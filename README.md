@@ -25,6 +25,7 @@ Get the installers from the **[latest release](https://github.com/Nicholasvoador
 | **Windows 10/11 x64** | `PenguinStream-<version>-Setup.exe` | Installer (per-user, no admin needed) |
 | | `PenguinStream-<version>-Portable.exe` | Runs without installing |
 | **Fedora 44** | `penguin-stream-<version>-1.fc44.x86_64.rpm` | `sudo dnf install ./penguin-stream-*.x86_64.rpm` |
+| **Fedora 45** | `penguin-stream-<version>-1.fc45.x86_64.rpm` | `sudo dnf install ./penguin-stream-*.x86_64.rpm` |
 | **Ubuntu 24.04 LTS** | `penguin-stream_<version>.ubuntu24.04_amd64.deb` | `sudo apt install ./penguin-stream_*.ubuntu24.04_amd64.deb` |
 | **Ubuntu 26.04 LTS** | `penguin-stream_<version>.ubuntu26.04_amd64.deb` | `sudo apt install ./penguin-stream_*.ubuntu26.04_amd64.deb` |
 | **Debian 13** | `penguin-stream_<version>.debian13_amd64.deb` | `sudo apt install ./penguin-stream_*.debian13_amd64.deb` |
@@ -37,6 +38,10 @@ versions refuse to connect instead of half-connecting.
 >
 > **Fedora codecs:** the RPM works with Fedora's stock FFmpeg libraries, NVENC included. AMD/Intel GPU encoding
 > (VA-API H.264) needs RPM Fusion's Mesa drivers. See [docs/FEDORA.md](docs/FEDORA.md).
+>
+> **Fedora release:** pick the RPM for your Fedora version. The engine links FFmpeg by soname, and
+> FFmpeg's major bumps its sonames (Fedora 44 has `libavcodec.so.62`, Fedora 45 has `.63`), so an RPM built
+> for one release won't install on another — `dnf` reports `nothing provides libavcodec.so.62`.
 >
 > **Ubuntu/Debian:** pick the `.deb` for your release. Each is built against that release's own FFmpeg, PipeWire and SDL,
 > and `apt` pulls in everything it needs. Use `apt install ./file.deb` (with the `./`), not `dpkg -i`, so dependencies are installed.
@@ -153,7 +158,7 @@ npm ci
 cmake -S media -B media/build && cmake --build media/build -j
 npm run app                 # run the desktop app from source
 npm test                    # full suite, incl. crypto inside the Electron runtime and a real PipeWire audio session
-npm run dist:linux          # -> dist/penguin-stream-<version>-1.fc44.x86_64.rpm (needs rpmbuild)
+npm run dist:linux          # -> dist/penguin-stream-<version>-1.fc<N>.x86_64.rpm (needs rpmbuild)
 npm run dist:deb            # -> dist/penguin-stream_<version>.<distro>_amd64.deb (needs podman; run dist:linux first)
 npm run dist:win            # -> dist/PenguinStream-<version>-Setup.exe + Portable.exe (needs podman)
 ```

@@ -60,6 +60,18 @@ if [ "$TARGET" = win ]; then
   rm -rf "$WINSTAGE" "$ROOT/dist/penguin-stream-$VERSION-windows-x64.zip"*
 else
   test -x "$ROOT/media/build/ps-media" || { echo "build media/build/ps-media first (cmake)" >&2; exit 1; }
+  # The engine links FFmpeg/SDL/PipeWire by soname, so an RPM only installs on
+  # the release it was built on. A stale engine (built on an older Fedora)
+  # produces an RPM whose libavcodec/libswscale sonames nothing here provides,
+  # and dnf refuses it with "nothing provides ...". Catch that before packaging.
+  MISSING="$(ldd "$ROOT/media/build/ps-media" | awk '/=> not found/ {print $1}')"
+  if [ -n "$MISSING" ]; then
+    echo "ps-media links libraries this system does not provide:" >&2
+    echo "$MISSING" | sed 's/^/  /' >&2
+    echo "Rebuild the engine against this release first:" >&2
+    echo "  rm -rf media/build && cmake -S media -B media/build && cmake --build media/build" >&2
+    exit 1
+  fi
   install -m755 "$ROOT/media/build/ps-media" "$STAGE/bin/ps-media"
   strip "$STAGE/bin/ps-media" 2>/dev/null || true
 fi

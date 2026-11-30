@@ -8,6 +8,15 @@ Windows: see WINDOWS.md for untested vcpkg/MSVC instructions. Packaging must inc
 
 Release gates: real Windows↔Fedora desktop/video/audio/input tests, permission cancellation/revocation and lock/unlock, malicious media/control tests, reviewed cryptography, maintained coturn deployment and public CGNAT measurement, clean-machine install/uninstall, license inventory, reproducible checksums/signatures. None is implied by a successful local source build.
 
+## Per-release native packages
+
+Native packages link the distribution's own FFmpeg, PipeWire and SDL, and their sonames change when those
+libraries bump majors. So build each package on the distribution release it targets, and rebuild (don't patch)
+when that release moves: the `.deb`s already build inside per-release containers, and the `.rpm` must be built on
+the target Fedora (its `Requires` are computed from the engine binary). `scripts/build-desktop.sh` refuses to
+package an engine whose libraries are missing on the build host, which is exactly the state that produces an
+uninstallable RPM.
+
 ## Local allowlisted archive
 
 Run `python3 scripts/package.py`. The deterministic uncompressed TAR includes

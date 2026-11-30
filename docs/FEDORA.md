@@ -9,6 +9,11 @@ sudo dnf install ./penguin-stream-*.x86_64.rpm
 
 dnf pulls in the FFmpeg, SDL2 (sdl2-compat) and PipeWire libraries automatically. Start it from the app menu, or run `penguin-stream`.
 
+**Match the RPM to your Fedora release** (`-1.fc44` vs `-1.fc45`). The media engine links FFmpeg by
+soname and FFmpeg's major release changes those sonames — Fedora 44 has `libavcodec.so.62` / `libswscale.so.9`,
+Fedora 45 has `.63` / `.10`. Installing the wrong one fails with `nothing provides libavcodec.so.<n>`, because no
+package on that release can satisfy it. Building the RPM on the release you're targeting is what keeps them in step.
+
 ## GPU encoding (recommended for hosting)
 
 Fedora's stock FFmpeg (`ffmpeg-free`) decodes H.264, includes **NVENC** (NVIDIA, with the proprietary driver installed),

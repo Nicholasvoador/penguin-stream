@@ -17,8 +17,12 @@ License:        MIT
 URL:            https://github.com/Nicholasvoador/penguin-stream
 ExclusiveArch:  x86_64
 
-# The media engine links FFmpeg by soname, so either Fedora's ffmpeg-free
-# libraries or RPM Fusion's (adding NVENC/VA-API H.264) satisfy it.
+# The media engine links FFmpeg by soname, so rpmbuild derives the actual
+# requires from the built binary: libavcodec.so.63 / libswscale.so.10 on Fedora
+# 45, .62 / .9 on Fedora 44. Either Fedora's ffmpeg-free libraries or RPM
+# Fusion's (adding NVENC/VA-API H.264) satisfy them. Because those sonames
+# change with FFmpeg's major version, build the RPM on the same Fedora release
+# that will install it (scripts/build-desktop.sh refuses a stale engine).
 Requires:       xdg-desktop-portal
 Recommends:     (xdg-desktop-portal-kde or xdg-desktop-portal-gnome)
 Recommends:     pipewire
@@ -57,6 +61,11 @@ EOF
 %{_datadir}/icons/hicolor/512x512/apps/penguin-stream.png
 
 %changelog
+* Mon Nov 30 2026 Penguin Stream contributors <noreply@github.com> - 1.5.0-1
+- Unattended remote access (off by default)
+- Rebuilt against the target release's own FFmpeg (Fedora 45 ships FFmpeg 9,
+  whose libavcodec.so.63/libswscale.so.10 the 1.5.0 fc44 package did not require)
+
 * Mon Sep 28 2026 Penguin Stream contributors <noreply@github.com> - 1.4.0-1
 - Ubuntu/Debian packages, lower latency, new mascot and icons, bug fixes
 
