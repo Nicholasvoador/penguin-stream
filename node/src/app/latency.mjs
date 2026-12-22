@@ -51,6 +51,19 @@ export class ClockSync {
   get minRttMs() { return this.samples.length ? Math.min(...this.samples.map((s) => s.rtt)) / 1000 : null; }
 }
 
+/**
+ * How long an input's result waits for the next capture (ms, average).
+ * A steady stream samples the screen every frame: half a frame. Capture is
+ * event driven though, so a low frame rate does not mean a long wait by
+ * itself (a still desktop sends few frames, yet a change goes out at once).
+ * What does make it wait is a host still busy with the previous frame.
+ */
+export function captureWaitMs(fps, targetFps = 60, hostMs = 0) {
+  const gap = 1000 / Math.max(1, fps);
+  const busy = Math.min(Math.max(0, hostMs), gap);
+  return Math.min(gap / 2, 500 / Math.max(1, targetFps) + (busy * busy) / (2 * gap));
+}
+
 /** Small rolling summary: avg / p95 / max of the values added since the last take(). */
 export class Summary {
   constructor() { this.values = []; }

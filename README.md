@@ -30,8 +30,9 @@ Get the installers from the **[latest release](https://github.com/Nicholasvoador
 | **Ubuntu 26.04 LTS** | `penguin-stream_<version>.ubuntu26.04_amd64.deb` | `sudo apt install ./penguin-stream_*.ubuntu26.04_amd64.deb` |
 | **Debian 13** | `penguin-stream_<version>.debian13_amd64.deb` | `sudo apt install ./penguin-stream_*.debian13_amd64.deb` |
 
-`SHA256SUMS.txt` in each release lists the checksums. **Both computers need the same version.** Peers on different
-versions refuse to connect instead of half-connecting.
+`SHA256SUMS.txt` in each release lists the checksums. After that, Penguin Stream **updates itself**: it tells you when there is
+a new version and installs it when you click. Recent versions can connect to each other, but the friends list works only
+when both sides have it, so keep both up to date.
 
 > [!NOTE]
 > **Windows SmartScreen:** the builds aren't code-signed yet, so Windows may say "unrecognized app". Choose *More info → Run anyway*.
@@ -52,9 +53,10 @@ versions refuse to connect instead of half-connecting.
    system dialog (and allow *remote control* if you want the other person to use your keyboard/mouse).
 2. Send the **invitation** privately (chat/DM). It stays the same every time you share, so your friend can keep it and
    reuse it. **New code** replaces it only when you ask, e.g. if it reached the wrong person.
-3. **Viewer:** open Penguin Stream → **Connect to a screen** → paste → **Connect**. Next time, **Reconnect to the last host**
-   is one click.
+3. **Viewer:** open Penguin Stream → **Connect to a screen** → paste → **Connect**.
 4. Both sides see **four verification words**. The host clicks **Allow** only if they match.
+5. **Save each other** when Penguin Stream offers it. From then on, open **Friends** and click **Ask to connect** or **Show my
+   screen**; the other person just accepts. No invitation, no words, and it keeps working when either of you changes network.
 
 If the connection drops, nobody has to start over: the host keeps sharing on the same invitation, and the viewer
 reconnects by itself and gets straight back in without a new approval. Only **Stop sharing** or **Disconnect** ends it.

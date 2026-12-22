@@ -148,6 +148,34 @@ void compositePointer(const PointerState& p, uint8_t* frame, int width, int heig
 
 // SendInput-based keyboard/mouse injection for one captured monitor. Shared by
 // the DXGI and GDI capture paths; thread-safe (control thread vs. frame thread).
+// A game that keeps the GPU at 99% makes the desktop copy and the encoder wait
+// behind its frames (seen on a real host: 110 ms per frame, 4 fps). Ask the GPU
+// scheduler to run this process first, as Sunshine and OBS do. HIGH, never
+// REALTIME: with hardware-accelerated GPU scheduling REALTIME has frozen NVENC.
+// Best effort: HIGH may need administrator rights, then the next class is used.
+void raiseGpuPriority(ID3D11Device* device) {
+  using SetPriority = LONG(WINAPI*)(HANDLE, int);   // D3DKMTSetProcessSchedulingPriorityClass
+  static const char* granted = [] {
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
+    auto set = gdi ? reinterpret_cast<SetPriority>(
+                         reinterpret_cast<void*>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass")))
+                   : nullptr;
+    if (!set) return "unavailable";
+    if (set(GetCurrentProcess(), 4) >= 0) return "high";
+    if (set(GetCurrentProcess(), 3) >= 0) return "above normal";
+    return "denied";
+  }();
+  ComPtr<IDXGIDevice> dxgi;
+  HRESULT hr = device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(dxgi.GetAddressOf()));
+  if (SUCCEEDED(hr)) hr = dxgi->SetGPUThreadPriority(7);
+  static bool told = false;
+  if (!told) {
+    told = true;
+    fprintf(stderr, "GPU priority: process %s, capture device %s\n", granted, SUCCEEDED(hr) ? "raised" : "unchanged");
+  }
+}
+
 class WinInjector {
  public:
   void setAllowed(bool allowed) {
@@ -509,6 +537,7 @@ class DxgiSource final : public CaptureSource {
                            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
                            device_.GetAddressOf(), nullptr, context_.GetAddressOf());
     if (FAILED(hr)) { error = dxgiError("D3D11CreateDevice", hr); return false; }
+    raiseGpuPriority(device_.Get());
     ComPtr<IDXGIOutput1> output1;
     hr = selectedOutput.As(&output1);
     if (FAILED(hr)) { error = dxgiError("Query IDXGIOutput1", hr); releaseDuplication(); return false; }

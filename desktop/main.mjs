@@ -93,6 +93,9 @@ if (!process.env.PS_UI_SNAPSHOT && !app.requestSingleInstanceLock()) {
   let ui = null;
   let tray = null;
   let remoteState = { enabled: false };
+  let friendState = { keepRunning: false, online: false, request: null };
+  /** Something still needs the app after its window is closed. */
+  const background = () => remoteState.enabled || friendState.keepRunning;
   let awakeBlocker = null;   // remote access on: the PC does not suspend by itself
   let liveBlocker = null;    // a session is live: the display stays on too
   let toldAboutTray = false;
@@ -120,7 +123,7 @@ if (!process.env.PS_UI_SNAPSHOT && !app.requestSingleInstanceLock()) {
   app.on('second-instance', () => { void showWindow(); });
 
   const updateTray = () => {
-    if (!remoteState.enabled) {
+    if (!background()) {
       tray?.destroy();
       tray = null;
       return;
@@ -136,13 +139,17 @@ if (!process.env.PS_UI_SNAPSHOT && !app.requestSingleInstanceLock()) {
       }
     }
     const live = remoteState.live;
-    tray.setToolTip(live ? 'Penguin Stream: someone is using this PC remotely' : 'Penguin Stream: remote access is on');
+    const asking = friendState.request;
+    const status = live ? `Remote session in progress (device ${live.fingerprint})`
+      : asking ? `${asking.name} is asking to connect` : remoteState.enabled ? 'Remote access is on'
+        : friendState.online ? 'Friends can reach you' : 'Running in the background';
+    tray.setToolTip(`Penguin Stream: ${live ? 'someone is using this PC remotely' : status[0].toLowerCase() + status.slice(1)}`);
     tray.setContextMenu(Menu.buildFromTemplate([
-      { label: live ? `Remote session in progress (device ${live.fingerprint})` : 'Remote access is on', enabled: false },
+      { label: status, enabled: false },
       { type: 'separator' },
       { label: 'Open Penguin Stream', click: () => { void showWindow(); } },
       ...(live ? [{ label: 'End the remote session', click: () => ui?.remoteAccess.endSession() }] : []),
-      { label: 'Turn off remote access', click: () => ui?.remoteAccess.disable() },
+      ...(remoteState.enabled ? [{ label: 'Turn off remote access', click: () => ui?.remoteAccess.disable() }] : []),
       { type: 'separator' },
       { label: 'Quit', click: () => app.quit() },
     ]));
@@ -157,7 +164,19 @@ if (!process.env.PS_UI_SNAPSHOT && !app.requestSingleInstanceLock()) {
     } catch { /* not supported on this desktop: harmless */ }
     updateTray();
     // Switched off from the tray with no window open: nothing left to do.
-    if (started && !remoteState.enabled && !win && !quitting) app.quit();
+    if (started && !background() && !win && !quitting) app.quit();
+  };
+
+  let lastFriendState = '';
+  const onFriends = (st) => {
+    const key = JSON.stringify(st);
+    if (key === lastFriendState) return;      // sent on every presence change; the tray shows only this much
+    lastFriendState = key;
+    friendState = st;
+    updateTray();
+    // A request with no window open: bring one up, the answer is given there.
+    if (started && st.request && !win) void showWindow();
+    if (started && !background() && !win && !quitting) app.quit();
   };
 
   // While a stream is live, keep the machine and its display awake: an idle
@@ -227,10 +246,10 @@ if (!process.env.PS_UI_SNAPSHOT && !app.requestSingleInstanceLock()) {
     // Remote access on: closing the window keeps the app (and the listener)
     // running in the tray. The window itself is released to save memory.
     win.on('close', () => {
-      if (!quitting && remoteState.enabled && !toldAboutTray) {
+      if (!quitting && background() && !toldAboutTray) {
         toldAboutTray = true;
         notify('Penguin Stream is still running',
-          'Remote access is on, so Penguin Stream keeps running in the background. Quit it from the tray icon.');
+          `${remoteState.enabled ? 'Remote access is on, so it' : 'It'} keeps running in the background. Quit it from the tray icon.`);
       }
     });
     win.on('closed', () => { win = null; });
@@ -249,13 +268,19 @@ if (!process.env.PS_UI_SNAPSHOT && !app.requestSingleInstanceLock()) {
     const { startUi } = await import('../node/src/ui/server.mjs');
     ui = await startUi({
       port: 0, open: false, quiet: true, onSessionChange,
-      desktop: { notify, setStartAtLogin, getStartAtLogin, onRemoteAccess },
+      desktop: { notify, setStartAtLogin, getStartAtLogin, onRemoteAccess, onFriends,
+        updater: {
+          packaged: app.isPackaged,
+          portableFile: process.env.PORTABLE_EXECUTABLE_FILE,
+          helper: process.platform === 'linux' ? path.join(process.resourcesPath, 'bin', 'ps-update') : undefined,
+          quit: ({ relaunch }) => { if (relaunch) app.relaunch(); app.quit(); },
+        } },
     });
     onRemoteAccess(ui.remoteAccess.state());
     if (startHidden && !process.env.PS_UI_SNAPSHOT) {
-      // Started at login for remote access. If it has been switched off since,
-      // there is nothing to do in the background.
-      if (!ui.remoteAccess.state().enabled) { app.quit(); return; }
+      // Started at login for remote access or friends. If both have been
+      // switched off since, there is nothing to do in the background.
+      if (!background()) { app.quit(); return; }
       started = true;
       return;
     }
@@ -276,8 +301,8 @@ if (!process.env.PS_UI_SNAPSHOT && !app.requestSingleInstanceLock()) {
     Promise.race([ui.close(), new Promise((r) => setTimeout(r, 1500))])
       .finally(() => app.exit(0));
   });
-  // With remote access on, Penguin Stream lives on in the tray.
+  // With remote access on (or "keep running"), Penguin Stream lives on in the tray.
   app.on('window-all-closed', () => {
-    if (!remoteState.enabled || quitting) app.quit();
+    if (!background() || quitting) app.quit();
   });
 }

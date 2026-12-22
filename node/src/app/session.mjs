@@ -12,6 +12,7 @@
 
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 
 import { hostSession, joinSession } from '../signal/client.mjs';
 import { parseInvitation } from '../signal/code.mjs';
@@ -23,7 +24,8 @@ import { CaptureEngine, ViewEngine } from '../media/engine.mjs';
 import { AudioCapture, AudioPlayer } from '../media/audio.mjs';
 import { createInputValidator, inputClass } from '../media/input.mjs';
 import { resolveRelay, describeRelay } from '../net/relay.mjs';
-import { AdaptiveBitrate, ClockSync, QueueDelay, Summary, nowUs, latencyTips } from './latency.mjs';
+import { AdaptiveBitrate, ClockSync, QueueDelay, Summary, captureWaitMs, nowUs, latencyTips } from './latency.mjs';
+import { cleanName } from './contacts.mjs';
 
 /** Optional self-hosted rendezvous. Pairing uses public Nostr relays by default. */
 export const DEFAULT_RENDEZVOUS = process.env.PENGUIN_RENDEZVOUS || undefined;
@@ -53,8 +55,45 @@ function expectHello(peer, emit) {
   timer.unref?.();
 }
 
-function checkHello(msg, emit) {
+/** Introduces this device once the session is secure and approved. */
+function sayHello(peer, opts) {
+  try {
+    peer.sendControl({ t: 'hello', app: 'penguin-stream', version: APP_VERSION, protocol: PROTOCOL_VERSION,
+      name: opts.displayName || os.hostname(), platform: process.platform, friends: opts.friends === true });
+  } catch { /* closing */ }
+}
+
+/**
+ * Ends a session whose path died. SCTP alone takes 10-20 s to give up, with
+ * the picture frozen all that time. Both sides hear from each other at least
+ * every 2 s (ping/pong), so total silence for SILENCE_MS means the path is
+ * gone. Polls the transport's byte counter: no work per frame or packet.
+ * Started by the first ping/pong, so peers too old to send any are left alone.
+ */
+const SILENCE_MS = 5000;
+function watchSilence(peer, limitMs, onDead) {
+  let bytes = -1;
+  let heardAt = Date.now();
+  let checkedAt = Date.now();
+  const timer = setInterval(() => {
+    const now = Date.now();
+    const n = peer.bytesReceived;
+    // Our own process was stalled or the PC slept: give the path a fresh chance.
+    if (n !== bytes || now - checkedAt > 2000) { bytes = n; heardAt = now; }
+    checkedAt = now;
+    if (now - heardAt >= limitMs) { clearInterval(timer); onDead(`connection lost (nothing received for ${Math.round(limitMs / 1000)} s)`); }
+  }, 500);
+  timer.unref?.();
+  return timer;
+}
+
+function checkHello(msg, emit, peer) {
+  if (msg?.t === 'friend-added') { emit('friend-added', peer.remoteStatic.toString('base64')); return; }
   if (msg?.t !== 'hello') return;
+  emit('peer-info', {
+    publicKey: peer.remoteStatic.toString('base64'), name: cleanName(msg.name), platform: cleanName(msg.platform, 16),
+    version: cleanName(msg.version, 20), friends: msg.friends === true,
+  });
   if (msg.protocol !== PROTOCOL_VERSION) {
     emit('error', new Error(`the other side runs Penguin Stream ${String(msg.version).slice(0, 20)} ` +
       `(protocol ${String(msg.protocol).slice(0, 5)}), this is ${APP_VERSION} (protocol ${PROTOCOL_VERSION}); ` +
@@ -193,6 +232,7 @@ export class Host extends EventEmitter {
           sas: info.sas.phrase,
           sasWords: info.sas.words,
           fingerprint: fingerprint(info.remoteStatic),
+          publicKey: info.remoteStatic.toString('base64'),
           trusted: Boolean(known),
           label: known?.label || null,
           transport: info.transport,
@@ -217,7 +257,7 @@ export class Host extends EventEmitter {
       // No idle timer: an invitation waits for a viewer until the host stops
       // sharing (1.3.1 silently gave up after 30 minutes).
       sessionTimeoutMs: this.opts.sessionTimeoutMs ?? 0,
-      // Remote access: viewer sessions this listener already saw (anti-replay).
+      // Viewer sessions this host already dealt with (replays, old attempts).
       spentPartners: this.opts.spentPartners ?? null,
     });
     // Stop pressed in the last instant: never start capturing afterwards.
@@ -380,6 +420,7 @@ export class Host extends EventEmitter {
       // Clock sync for the latency meter: answer with our monotonic clock.
       if (msg?.t === 'ping' && Number.isFinite(msg.t0)) {
         try { peer.sendControl({ t: 'pong', t0: msg.t0, th: nowUs() }); } catch { /* closing */ }
+        this._silenceTimer ??= watchSilence(peer, this.opts.silenceMs ?? SILENCE_MS, (reason) => this.close(reason));
       }
       if (msg?.t === 'viewer-report' && (Number.isFinite(msg.delayRiseMs) || Number.isFinite(msg.qdMs))) {
         const clamp = (v, hi) => (Number.isFinite(v) ? Math.max(0, Math.min(hi, v)) : undefined);
@@ -401,7 +442,7 @@ export class Host extends EventEmitter {
       if (msg?.t === 'viewer-state' && typeof msg.kbm === 'boolean' && typeof msg.pad === 'boolean') {
         this.emit('viewer-state', { kbm: msg.kbm, pad: msg.pad, pads: Number.isInteger(msg.pads) ? msg.pads : 0 });
       }
-      checkHello(msg, (...a) => this.emit(...a));
+      checkHello(msg, (...a) => this.emit(...a), peer);
     });
 
     const validateInput = createInputValidator();
@@ -413,7 +454,7 @@ export class Host extends EventEmitter {
       this.engine?.sendInput(valid);
     });
 
-    try { peer.sendControl({ t: 'hello', app: 'penguin-stream', version: APP_VERSION, protocol: PROTOCOL_VERSION }); } catch { /* closing */ }
+    sayHello(peer, this.opts);
     expectHello(peer, (...a) => this.emit(...a));
     this.#announcePermissions();
 
@@ -451,6 +492,11 @@ export class Host extends EventEmitter {
         this.emit('log', `audio unavailable: ${e.message}`); void this.audio.stop();
       }
     }
+  }
+
+  /** The user saved the other person: offer them to add this device back. */
+  tellFriendAdded() {
+    try { this.session?.peer.sendControl({ t: 'friend-added' }); } catch { /* closing: the friend line tells them */ }
   }
 
   /** A short message shown on the viewer's side (why a session ended, etc.). */
@@ -491,6 +537,7 @@ export class Host extends EventEmitter {
     this._closed = true;
     this._abort.abort();
     if (this._abrTimer) clearInterval(this._abrTimer);
+    clearInterval(this._silenceTimer);
     clearTimeout(this._mediaStartTimer);
     this.engine?.sendInput({ t: 'release_all' });
     void this.audio?.stop();
@@ -574,6 +621,8 @@ export class Viewer extends EventEmitter {
       // The words are known once the handshake completes - show them now,
       // while the host is being asked to compare them.
       onHandshake: ({ sas }) => this.emit('sas', { phrase: sas.phrase, words: sas.words }),
+      // A saved friend: only their device will do (checked by the handshake).
+      expectedKey: this.opts.expectedKey ? Buffer.from(this.opts.expectedKey, 'base64') : null,
       // Finding the host (Nostr) + the host clicking Allow can take a while;
       // Cancel stops it at any time.
       sessionTimeoutMs: this.opts.sessionTimeoutMs ?? 180_000,
@@ -632,6 +681,7 @@ export class Viewer extends EventEmitter {
 
     peer.on('control', (msg) => {
       if (msg?.t === 'media-config') {
+        this.targetFps = Number.isFinite(msg.config?.fps) ? msg.config.fps : 60;
         this.emit('media-config', msg.config);
         this.engine.sendConfig(msg.config);
       } else if (msg?.t === 'host-permissions') {
@@ -648,6 +698,7 @@ export class Viewer extends EventEmitter {
         this.emit('notice', msg.text.slice(0, 300));
       } else if (msg?.t === 'pong' && Number.isFinite(msg.t0) && Number.isFinite(msg.th)) {
         this.clock.add(msg.t0, msg.th, nowUs());
+        this._silenceTimer ??= watchSilence(peer, this.opts.silenceMs ?? SILENCE_MS, (reason) => this.close(reason));
       } else if (msg?.t === 'host-stats') {
         const num = (v) => (Number.isFinite(v) ? v : null);
         this.hostStats = {
@@ -656,14 +707,14 @@ export class Viewer extends EventEmitter {
           maxFrameBytes: num(msg.maxFrameBytes), dropped: num(msg.dropped),
         };
       }
-      checkHello(msg, (...a) => this.emit(...a));
+      checkHello(msg, (...a) => this.emit(...a), peer);
     });
     // Clock sync: a burst at start, then every 2 s (tiny, rides the control channel).
     const ping = () => { try { peer.sendControl({ t: 'ping', t0: nowUs() }); } catch { /* closing */ } };
     for (let i = 0; i < 5; i++) setTimeout(ping, 50 + i * 120).unref?.();
     this._pingTimer = setInterval(ping, 2000);
     this._pingTimer.unref?.();
-    try { peer.sendControl({ t: 'hello', app: 'penguin-stream', version: APP_VERSION, protocol: PROTOCOL_VERSION }); } catch { /* closing */ }
+    sayHello(peer, this.opts);
     expectHello(peer, (...a) => this.emit(...a));
 
     // Keyframe requests: ask at once when a frame is lost, then wait for the
@@ -782,11 +833,10 @@ export class Viewer extends EventEmitter {
     const frames = arrival?.n ?? 0;
     const lostPct = frames + this.lostWindow > 0 ? (100 * this.lostWindow) / (frames + this.lostWindow) : 0;
     // Input -> result on screen, estimated from measured parts: an input needs
-    // half a round trip to reach the host, then waits on average half a frame
-    // for the next capture, then takes the full capture -> screen path.
-    const fps = h.fps || 60;
+    // half a round trip to reach the host, waits for the next capture, then
+    // takes the full capture -> screen path.
     const inputMs = totalMs !== null && Number.isFinite(this.clock.rttMs)
-      ? this.clock.minRttMs / 2 + 500 / fps + totalMs : null;
+      ? this.clock.minRttMs / 2 + captureWaitMs(h.fps || 60, this.targetFps ?? 60, hostMs) + totalMs : null;
     const out = {
       synced: this.clock.ready,
       inputMs,
@@ -803,6 +853,10 @@ export class Viewer extends EventEmitter {
     out.tips = latencyTips(out);
     this.engine?.overlay(overlayText(out, this.hostStats, this.viewStats, transport));
     return out;
+  }
+
+  tellFriendAdded() {
+    try { this.session?.peer.sendControl({ t: 'friend-added' }); } catch { /* closing: the friend line tells them */ }
   }
 
   /** Live viewer toggles: { kbm?, pad?, capture? }. */
@@ -822,6 +876,7 @@ export class Viewer extends EventEmitter {
     if (this._keyframeTimer) clearInterval(this._keyframeTimer);
     if (this._reportTimer) clearInterval(this._reportTimer);
     if (this._pingTimer) clearInterval(this._pingTimer);
+    clearInterval(this._silenceTimer);
     void this.audio?.stop();
     this.engine?.stop();
     this.session?.close();

@@ -1,5 +1,54 @@
 # Changelog
 
+## 1.6.0 — 2026-12-21
+
+Save the people you connect with and reach them again with one click, without sending an invitation. The app can now
+update itself. Reconnecting after a dropout takes seconds instead of up to half a minute, and the window barely uses
+the processor while it sits idle.
+
+Invitations and remote access work with older versions as before. The friends list needs 1.6.0 on both sides.
+
+### New: friends
+- After a session with someone new, Penguin Stream offers to **save them with a nickname**. They are told, and can **add
+  you back** with one click, even if they were offline when you saved them.
+- **Ask to connect** or **Show my screen** from the list. The other person accepts or declines, and chooses whether you may
+  use their keyboard, mouse and controllers. No invitation and no words to compare: each side checks that it is talking to
+  the exact device that was saved.
+- A friend's address is their device's permanent key, not an IP address or a code, so it **keeps working when their
+  connection, network or invitation changes**. Device name and version update themselves. If a friend gets a new computer,
+  *Edit → Moved to a new device* carries the nickname over.
+- You see who is online. People you have not saved cannot see that you are, and cannot ask to connect. Block anyone, or turn
+  *Friends can reach me* off to appear offline.
+- *Keep running when I close the window* (off by default) leaves the app in the tray so requests still arrive.
+- The list is written safely to disk with a backup copy. Devices approved in earlier versions appear under *People you
+  connected with*.
+
+### New: updates inside the app
+- Penguin Stream looks for a new version now and then, shows what is new, and installs it when you click **Update now**. It
+  never installs by itself and never during a session. Turn the check off under Settings → Updates.
+- Updates are **signed** with a release key that is built into the app; anything else is refused. On Linux the package
+  manager installs it after you enter your password, and the part that runs as administrator checks the signature again.
+- Versions before 1.6.0 cannot do this, so install 1.6.0 by hand once.
+
+### Faster recovery
+- **Reconnecting could take 8–9 s; now about 1.2 s.** Some relays repeat the last minute of messages to a returning
+  host, which then waited 6 s for a connection attempt that no longer existed. Five re-connections in a row over the real
+  relays: up to 9.3 s before, 1.1–1.2 s after.
+- **A dead connection is noticed after 5 s.** The picture used to stay frozen for 10–20 s first.
+
+### Resource usage and latency
+- The idle window went from **12.3% to 0.5% of a processor core** (installed app, Home page, KDE Wayland). An endless pulse animation and
+  blur effects were being painted by the CPU, also next to a running stream.
+- All friends share one small set of relay connections, which is closed during a live stream. Host send stage at 1080p60
+  NVENC, 1.5.0 vs 1.6.0 alternating (3 × 20 s each): 2.07 → 1.95 ms, no regression.
+- **Windows hosts ask for a higher GPU priority**, so a game that uses the whole GPU should no longer starve the capture and
+  the encoder. *Not proven yet on a real Windows PC; the log line "GPU priority" shows whether Windows granted it.*
+- The "click → result" estimate no longer adds a wait that does not happen at low frame rates.
+
+### Tests
+- 219 automated tests (34 new), including two complete copies of the app that meet, save each other, connect
+  through the list, lose the connection and recover.
+
 ## 1.5.0 — 2026-10-10
 
 Unattended access: reach your own PC from anywhere with nobody there to click *Allow*. It is **off until you switch it

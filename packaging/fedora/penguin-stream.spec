@@ -24,6 +24,7 @@ ExclusiveArch:  x86_64
 # change with FFmpeg's major version, build the RPM on the same Fedora release
 # that will install it (scripts/build-desktop.sh refuses a stale engine).
 Requires:       xdg-desktop-portal
+Recommends:     polkit
 Recommends:     (xdg-desktop-portal-kde or xdg-desktop-portal-gnome)
 Recommends:     pipewire
 
@@ -38,6 +39,10 @@ mkdir -p %{buildroot}/opt/penguin-stream %{buildroot}%{_bindir} \
          %{buildroot}%{_datadir}/applications %{buildroot}%{_datadir}/icons/hicolor/512x512/apps
 cp -a %{_sourcedir}/linux-unpacked/. %{buildroot}/opt/penguin-stream/
 chmod 4755 %{buildroot}/opt/penguin-stream/chrome-sandbox
+# In-app updates: root helper (started through pkexec) and its polkit prompt.
+install -m755 %{_sourcedir}/ps-update %{buildroot}/opt/penguin-stream/resources/bin/ps-update
+install -Dm644 %{_sourcedir}/io.github.nicholasvoador.penguinstream.policy \
+  %{buildroot}%{_datadir}/polkit-1/actions/io.github.nicholasvoador.penguinstream.policy
 ln -s /opt/penguin-stream/penguin-stream %{buildroot}%{_bindir}/penguin-stream
 install -m644 %{_sourcedir}/icon.png %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/penguin-stream.png
 cat > %{buildroot}%{_datadir}/applications/penguin-stream.desktop <<'EOF'
@@ -58,6 +63,7 @@ EOF
 /opt/penguin-stream
 %{_bindir}/penguin-stream
 %{_datadir}/applications/penguin-stream.desktop
+%{_datadir}/polkit-1/actions/io.github.nicholasvoador.penguinstream.policy
 %{_datadir}/icons/hicolor/512x512/apps/penguin-stream.png
 
 %changelog

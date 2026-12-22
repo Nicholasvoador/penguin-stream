@@ -83,6 +83,13 @@ export function relayList() {
 }
 
 const ANCHORS = 3;  // the first relays of the list are always used
+const TOPICS_PER_FILTER = 50;   // relays cap the size of a single filter
+
+function checkTopics(topics) {
+  const set = new Set(topics);
+  if (!set.size || ![...set].every((t) => typeof t === 'string' && /^[0-9a-f]{40}$/.test(t))) throw new Error('invalid nostr topic');
+  return set;
+}
 
 /**
  * Both peers must land on the same relays, so the choice is derived from the
@@ -100,18 +107,23 @@ export function pickRelays(list, n, topic) {
  * A broadcast channel: send(text) reaches every other subscriber of the
  * topic; 'data' fires with each distinct payload from someone else.
  *
+ * With `topics` instead of `topic` one set of connections serves many topics:
+ * send(text, topic), 'data' (text, topic), setTopics(list). The relays are
+ * then the same for everyone, so any two devices meet.
+ *
  * Emits: 'open' (first relay subscribed), 'data' (string), 'relay-error'
  * (url, message), 'relays' (number of relays currently subscribed), 'closed'.
  */
 export class NostrChannel extends EventEmitter {
-  constructor({ topic, kind, relays = relayList(), redundancy = REDUNDANCY, WebSocketImpl = WebSocket,
+  constructor({ topic, topics = [topic], kind, relays = relayList(), redundancy = REDUNDANCY, WebSocketImpl = WebSocket,
     reconnectBaseMs = RECONNECT_BASE_MS, reconnectMaxMs = RECONNECT_MAX_MS, pingIntervalMs = PING_INTERVAL_MS } = {}) {
     super();
     this.timing = { reconnectBaseMs, reconnectMaxMs, pingIntervalMs };
-    if (!/^[0-9a-f]{40}$/.test(topic) || !Number.isInteger(kind)) throw new Error('invalid nostr topic');
-    this.topic = topic;
+    if (!Number.isInteger(kind)) throw new Error('invalid nostr topic');
+    this.topic = topic ?? null;
+    this.topics = checkTopics(topics);
     this.kind = kind;
-    this.relays = pickRelays(relays, Math.min(redundancy, relays.length), topic);
+    this.relays = pickRelays(relays, Math.min(redundancy, relays.length), topic ?? 'shared');
     this.WebSocketImpl = WebSocketImpl;
     const { secretKey, publicKey } = schnorr.keygen();   // fresh, unlinkable per session
     this.secretKey = secretKey;
@@ -134,6 +146,27 @@ export class NostrChannel extends EventEmitter {
     return [...this.sockets.values()].filter((s) => s.open).length;
   }
 
+  /** Listen on a different set of topics (same subscription id: replaces the old one). */
+  setTopics(topics) {
+    const next = checkTopics(topics);
+    if (next.size === this.topics.size && [...next].every((t) => this.topics.has(t))) return;
+    this.topics = next;
+    for (const { ws, open } of this.sockets.values()) {
+      if (open) { try { this.#subscribe(ws); } catch { /* closing */ } }
+    }
+  }
+
+  #subscribe(ws) {
+    // `since` a little in the past tolerates clock skew between machines.
+    const since = Math.floor(Date.now() / 1000) - 60;
+    const all = [...this.topics];
+    const filters = [];
+    for (let i = 0; i < all.length; i += TOPICS_PER_FILTER) {
+      filters.push({ kinds: [this.kind], '#x': all.slice(i, i + TOPICS_PER_FILTER), since });
+    }
+    ws.send(JSON.stringify(['REQ', this.subId, ...filters]));
+  }
+
   #connect(url) {
     let ws;
     try {
@@ -152,9 +185,7 @@ export class NostrChannel extends EventEmitter {
       if (this.closed) { ws.close(); return; }
       entry.open = true;
       this.attempts.set(url, 0);
-      // `since` a little in the past tolerates clock skew between machines.
-      const since = Math.floor(Date.now() / 1000) - 60;
-      ws.send(JSON.stringify(['REQ', this.subId, { kinds: [this.kind], '#x': [this.topic], since }]));
+      this.#subscribe(ws);
       if (typeof ws.ping === 'function') {
         entry.ping = setInterval(() => {
           if (!entry.alive) { ws.terminate?.(); return; }   // missed a whole interval: dead
@@ -200,7 +231,9 @@ export class NostrChannel extends EventEmitter {
       const ev = msg[2];
       if (!ev || typeof ev !== 'object' || ev.kind !== this.kind || typeof ev.content !== 'string') return;
       if (ev.pubkey === this.pubkey) return;                      // our own echo
-      if (!Array.isArray(ev.tags) || !ev.tags.some((t) => Array.isArray(t) && t[0] === 'x' && t[1] === this.topic)) return;
+      const topic = Array.isArray(ev.tags)
+        ? ev.tags.find((t) => Array.isArray(t) && t[0] === 'x' && this.topics.has(t[1]))?.[1] : undefined;
+      if (!topic) return;
       if (ev.content.length > MAX_CONTENT) return;
       const id = typeof ev.id === 'string' ? ev.id : crypto.createHash('sha256').update(ev.content).digest('hex');
       if (this.seen.has(id)) return;                              // same event via another relay
@@ -209,7 +242,7 @@ export class NostrChannel extends EventEmitter {
       // Authenticity comes from the caller's AEAD seal, not from the relay or
       // the throwaway signature, so an unverifiable event is simply dropped
       // later when it fails to decrypt.
-      this.emit('data', ev.content);
+      this.emit('data', ev.content, topic);
     } else if (msg[0] === 'OK' && msg[2] === false) {
       this.emit('relay-error', url, `rejected event: ${msg[3] ?? 'no reason given'}`);
     } else if (msg[0] === 'CLOSED' && msg[1] === this.subId) {
@@ -218,11 +251,12 @@ export class NostrChannel extends EventEmitter {
   }
 
   /** Publishes to every connected relay. Resolves with the number reached. */
-  async send(content) {
+  async send(content, topic = this.topic) {
     if (this.closed) return 0;
+    if (!topic) throw new Error('no topic to send to');
     if (typeof content !== 'string' || content.length > MAX_CONTENT) throw new Error('nostr payload too large');
     const created_at = Math.floor(Date.now() / 1000);
-    const tags = [['x', this.topic]];
+    const tags = [['x', topic]];
     const id = crypto.createHash('sha256')
       .update(JSON.stringify([0, this.pubkey, created_at, this.kind, tags, content]))
       .digest();

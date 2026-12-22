@@ -79,3 +79,32 @@ there is no second factor or device allow-list yet. Relay operators can see that
 long as remote access is on (not who connects, nor any content). The device fingerprint shown at the PC is for auditing,
 not authorization. The KDE lock screen receives remote input per KWin's design, which lets you unlock remotely, but this is not
 verified in a real session yet.
+
+## 1.6 additions: friends and in-app updates
+
+### Friends
+- **A friend is a public key.** Saving someone stores the X25519 device key their Noise handshake proved in a session you both
+  approved. Sessions arranged through the list are locked to that key on both sides: the host lets nobody else in, and the
+  viewer drops the connection before any media if the device is a different one. A new key is never linked to a saved friend
+  automatically; the user has to do it (*Moved to a new device*).
+- **The line between two friends** is derived from the static Diffie-Hellman secret of both device keys (HKDF-SHA-256), so only
+  those two devices can read, write or find it. It carries small messages only: presence, requests and a one-time session code.
+  Streams still run their own Noise handshake with fresh keys. The line itself has no forward secrecy: someone who steals a
+  device key *and* recorded the relay traffic could read old presence and request messages, not streams.
+- **Freshness.** Messages carry a timestamp (±10 minutes), a nonce and their direction, so a relay cannot replay or reflect them.
+- **Nothing opens without a click.** A request only shows a prompt. People who are not saved cannot ring or see presence, and
+  blocked devices are not listened to at all, are refused on invitations, and are refused even with the access code.
+- **What relays see:** an IP address listening on a set of topics, and when messages pass. Topics are one-way values that
+  change daily. A relay can still tell that the topics one client listens to belong together, and that two clients share one.
+- **What a saved friend sees:** that you are online or in a session, your display name (the computer name unless you change
+  it), system and version. The same name is sent to anyone you approve in a session.
+
+### Updates
+- `update.json` in each release names every package with its SHA-256 and is signed with the project's Ed25519 key. The public
+  key is built into the app. GitHub, a mirror or a proxy cannot make the app install anything else.
+- Only newer versions are accepted, so an old signed release cannot be used to downgrade. A server can withhold an update; it
+  cannot forge one.
+- On Linux, `ps-update` runs as root through polkit (administrator password every time). It trusts nothing from the user's
+  session: it copies the package to a root-only folder first, then checks signature, version and checksum on that copy.
+- The Windows files are still not code-signed, so SmartScreen may appear for the first manual install.
+- Residual risk: whoever holds the release key can update every installation. It is kept outside the repository.

@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { configDir } from '../crypto/identity.mjs';
+import { cleanName } from './contacts.mjs';
 import { generateShareCode, normalizeShareCode, parseInvitation, generateAccessCode, normalizeAccessCode } from '../signal/code.mjs';
 
 export const RELAY_MODES = ['none', 'cloudflare', 'url', 'manual'];
@@ -83,6 +84,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
   accessCode: '',
   remoteKeepAwake: true,     // while remote access is on, the PC does not go to sleep by itself
   startAtLogin: false,       // desktop app: start (hidden) when you log in
+  // Friends list
+  displayName: '',           // what friends see; empty: this computer's name
+  friendsOnline: true,       // saved friends see you online and can ask to connect
+  keepRunning: false,        // desktop app: closing the window leaves it in the tray, so friends can reach you
+  checkUpdates: true,        // look for a new version now and then (never installs by itself)
   relay: Object.freeze({
     mode: 'none', cfKeyId: '', cfToken: '', url: '', turn: '', turnUser: '', turnPassword: '',
   }),
@@ -165,9 +171,10 @@ export function sanitizeSettings(input = {}) {
     try { out.accessCode = input.accessCode === '' ? '' : normalizeAccessCode(input.accessCode); } catch { /* invalid: ignore */ }
   }
   for (const k of ['lowLatency', 'overlay', 'adaptiveBitrate', 'audio', 'audioExcludeVoice', 'allowInput', 'allowGamepad', 'sendKbm', 'sendPad', 'forceRelay', 'noStun', 'autoReconnect',
-    'remoteAccess', 'remoteKeepAwake', 'startAtLogin']) {
+    'remoteAccess', 'remoteKeepAwake', 'startAtLogin', 'friendsOnline', 'keepRunning', 'checkUpdates']) {
     if (typeof input[k] === 'boolean') out[k] = input[k];
   }
+  if (typeof input.displayName === 'string') out.displayName = cleanName(input.displayName);
   set('stun', str(input.stun));
   for (const k of ['audioExclude', 'audioOnly']) {
     const v = str(input[k], 400);

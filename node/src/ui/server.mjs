@@ -21,7 +21,10 @@ import { spawn } from 'node:child_process';
 import { WebSocketServer } from 'ws';
 
 import { Host, Viewer, DEFAULT_RENDEZVOUS, APP_VERSION } from '../app/session.mjs';
-import { normalizeShareCode, parseInvitation } from '../signal/code.mjs';
+import { generateShareCode, normalizeShareCode, parseInvitation } from '../signal/code.mjs';
+import { FriendLines } from '../signal/friends.mjs';
+import { ContactStore } from '../app/contacts.mjs';
+import { Updater } from '../app/updater.mjs';
 import { nostrEnabled } from '../signal/client.mjs';
 import { loadOrCreateIdentity, TrustStore } from '../crypto/identity.mjs';
 import { cleanupTransport } from '../transport/peer.mjs';
@@ -53,19 +56,22 @@ function isLoopbackHost(value) {
 /**
  * @param {object} [o]
  * @param {object} [o.desktop] hooks the desktop shell provides (all optional):
- *   notify(title, body), setStartAtLogin(on) -> boolean, onRemoteAccess(state)
+ *   notify(title, body), setStartAtLogin(on) -> boolean, onRemoteAccess(state),
+ *   onFriends({ keepRunning, online, request }), updater (see app/updater.mjs, Shell)
  * @param {number} [o.remoteMediaStartMs] unattended sessions: how long screen
  *   capture may take to start before the session is ended and explained
  */
 export async function startUi({ port = 47800, open = true, quiet = false, HostClass = Host, ViewerClass = Viewer,
   CaptureEngineClass = CaptureEngine, consentTimeoutMs = 120_000, onSessionChange = null, desktop = {},
-  remoteMediaStartMs = 30_000 } = {}) {
+  remoteMediaStartMs = 30_000, FriendLinesClass = FriendLines, friendWaitMs = 120_000 } = {}) {
   const token = crypto.randomBytes(24).toString('base64url');
   const identity = loadOrCreateIdentity();
   const trust = new TrustStore();
   const settings = new SettingsStore();
   const logbook = new Logbook();
   logbook.startup({ version: APP_VERSION, extra: { device: identity.fingerprint } });
+  const contacts = new ContactStore();
+  if (contacts.recovered) logbook.write('warn', `friends list was damaged: ${contacts.recovered === 'backup' ? 'restored from the previous copy' : 'starting empty (the damaged file was kept)'}`);
   let lastNetcheck = null;
   let lastStatLog = 0;
   let netcheck = null;   // in-flight check, shared by concurrent callers
@@ -74,6 +80,11 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
   let active = null;
   let pendingConsent = null;   // { request, resolve, timer }
   let share = null;            // host: the running share (outlives single sessions)
+  // Connection attempts already dealt with. Some relays hand out the last
+  // minute of messages again to a new subscriber, so when a dropped viewer
+  // came back with the same invitation the host first locked onto their OLD
+  // attempt and waited 6 s for it (every reconnect took 8.4 s until 1.5.0).
+  const spentViewers = new Set();
   let viewerRetry = null;      // viewer: pending automatic reconnect { timer }
   let generation = 0;
   const bindSession = (instance) => {
@@ -105,6 +116,8 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
     hostPermissions: null, // viewer: what the host allows
     reconnect: null,       // viewer: { attempt, reason, at } while reconnecting
     viewerAccess: false,   // viewer: connected with a remote access code (no words to compare)
+    withFriend: null,      // this session was arranged with a saved friend (public key)
+    savePrompt: null,      // someone just met who is not saved yet (public key)
   };
 
   const pushLog = (line) => {
@@ -150,6 +163,8 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
     lastInvitation: settings.get().lastInvitation || null,
     viewerAccess: state.viewerAccess,
     remote: remotePublic(),
+    friends: friendsPublic(),
+    update: updater.state(),
     platform: process.platform,
     version: APP_VERSION,
   });
@@ -176,6 +191,7 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
     if (previous?.remote && remote) remote.live = null;
     onSessionChange?.(false);
     resumeRemoteListener();
+    friends?.resume();
     return previous;
   };
 
@@ -184,9 +200,11 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
   // being stopped was a remote one, the PC simply listens again.
   const stopActive = (reason = 'stopped by user') => {
     clearTimeout(share?.timer);
+    clearTimeout(share?.expiry);
     share = null;
     clearTimeout(viewerRetry?.timer);
     viewerRetry = null;
+    state.withFriend = null;
     const previous = endSession(reason, /stopped by user/.test(reason) ? 'The session was ended at the remote computer.' : null);
     state.code = null;
     state.permissions = null;
@@ -217,6 +235,8 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
       turnUser: str(opts.turnUser),
       turnPassword: typeof opts.turnPassword === 'string' && opts.turnPassword ? opts.turnPassword : undefined,
       relay: saved.relay,
+      displayName: saved.displayName,
+      friends: true,             // this version can be saved and reached as a friend
     };
   }
 
@@ -275,6 +295,9 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
       tokenKey,
       permissions: { kbm: opts.allowInput === true, pad: opts.allowGamepad === true },
       approved: new Set(),       // device fingerprints approved during this share
+      friends: new Set(opts.friend ? [opts.friend] : []),   // public keys whose request the user accepted
+      friendsOnly: Boolean(opts.friend),                    // arranged with a friend: nobody else gets in
+      expiry: null,
       fails: 0,
       timer: null,
       paused: false,             // a remote access session borrowed the screen
@@ -284,8 +307,22 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
     logbook.info(`share: fps=${num(pick('fps')) ?? 60} bitrate=${num(pick('bitrate')) ?? 15000} resolution=${pick('resolution')} ` +
       `adaptive=${pick('adaptiveBitrate') !== false} monitor=${monitor ? monitor.label : 'system picker'} ` +
       `monitors=${monitors.map((m) => `${m.name}:${m.id}${m.primary ? '*' : ''}`).join(' ') || 'unknown'}`);
+    if (opts.friend) state.withFriend = opts.friend;
+    expireFriendShare();
     launchHost();
     return { ok: true };
+  }
+
+  /** A share arranged with a friend does not wait forever: it ends if they never (re)connect. */
+  function expireFriendShare() {
+    if (!share?.friendsOnly) return;
+    clearTimeout(share.expiry);
+    share.expiry = setTimeout(() => {
+      if (!share?.friendsOnly || state.mode === 'hosting-live') return;
+      pushLog(`stopped waiting for ${friendName(state.withFriend)}`);
+      stopActive('the friend did not connect');
+    }, friendWaitMs);
+    share.expiry.unref?.();
   }
 
   /** One connection attempt / session of the current share. */
@@ -298,6 +335,7 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
       code: s.code,
       allowInput: s.permissions.kbm,
       allowGamepad: s.permissions.pad,
+      spentPartners: spentViewers,
       // The latest Wayland grant (saved after each session) avoids the picker.
       // Read when capture starts: the share may have waited for hours.
       restoreToken: () => settings.get().portalTokens?.[s.tokenKey],
@@ -328,19 +366,43 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
     });
     scope.on('secure', (t) => {
       s.fails = 0;
+      clearTimeout(s.expiry);
       onSessionChange?.(true);
       pauseRemoteListener();
+      void friends?.pause();
       logbook.info(`connected: ${t?.relayed ? 'relay' : 'direct'} ${t?.localType ?? ''}->${t?.remoteType ?? ''} ${t?.protocol ?? ''}`);
     });
     scope.on('error', (e) => pushLog(`error: ${e.message}`));
+    bindPeerInfo(scope);
     scope.on('closed', (reason) => {
-      pushLog(`session ended: ${reason} - still sharing, the same invitation works to reconnect`);
+      pushLog(`session ended: ${reason} - ${s.friendsOnly ? 'waiting a moment in case they reconnect' : 'still sharing, the same invitation works to reconnect'}`);
       rearmHost(reason, startedAt, false);
+      expireFriendShare();
     });
 
     // Resolved by the /api/consent endpoint when the user clicks.
     host.start(async (request) => {
       if (!scope.current() || pendingConsent) return false;
+      const { publicKey, ...shown } = request;
+      const contact = publicKey ? contacts.get(publicKey) : null;
+      if (contact?.status === 'blocked') {
+        pushLog(`refused ${ContactStore.displayName(contact)}: blocked`);
+        return false;
+      }
+      // The user already accepted this friend's request, and the handshake
+      // just proved this is that friend's device: no words to compare.
+      if (publicKey && s.friends.has(publicKey)) {
+        pushLog(`${friendName(publicKey)} connected (request accepted)`);
+        state.withFriend = publicKey;
+        state.sas = request.sas;
+        setMode('hosting-live');
+        return true;
+      }
+      if (s.friendsOnly) {
+        pushLog(`refused device ${request.fingerprint}: this session was arranged with ${friendName(state.withFriend)}`);
+        return { ok: false, reason: 'this session is for someone else' };
+      }
+      request = contact && ContactStore.displayName(contact) ? { ...shown, trusted: true, label: ContactStore.displayName(contact) } : shown;
       if (s.approved.has(request.fingerprint) && settings.get().autoReconnect !== false) {
         pushLog(`${request.label || 'viewer'} reconnected (approved earlier in this share)`);
         state.sas = request.sas;
@@ -623,6 +685,10 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
   /** The handshake proved the viewer holds the access code: let it in, unless the PC is busy. */
   function approveRemote(r, host, request) {
     if (remote !== r || r.listener !== host) return false;
+    if (request.publicKey && contacts.isBlocked(request.publicKey)) {
+      pushLog(`remote access: refused blocked device ${request.fingerprint}`);
+      return false;
+    }
     const waitingShare = active?.kind === 'host' && !active.remote && share && state.mode === 'hosting-waiting';
     if (active && !waitingShare) {
       pushLog(`remote access: refused device ${request.fingerprint} - this PC is in another session`);
@@ -633,6 +699,7 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
       // Borrow the screen; the invitation works again once this session ends.
       clearTimeout(share.timer);
       share.timer = null;
+      clearTimeout(share.expiry);
       share.paused = true;
       endSession('paused for a remote access session');
       pushLog('sharing paused while a remote access session runs; your invitation works again afterwards');
@@ -673,6 +740,7 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
       state.transport = t;
       if (r.live) r.live.transport = t;
       onSessionChange?.(true);
+      void friends?.pause();
       const route = t?.relayed ? 'through a relay' : 'directly';
       pushLog(`remote access: device ${r.live?.fingerprint ?? '?'} connected ${route} with this PC's access code`);
       logbook.info(`connected: ${t?.relayed ? 'relay' : 'direct'} ${t?.localType ?? ''}->${t?.remoteType ?? ''} ${t?.protocol ?? ''} (remote access)`);
@@ -681,6 +749,7 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
       remoteChanged();
     });
     scope.on('error', (e) => pushLog(`error: ${e.message}`));
+    bindPeerInfo(scope);
     scope.on('closed', (reason) => finishRemoteLive(reason));
     remoteChanged();
   }
@@ -802,11 +871,14 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
       lowLatency: opts.lowLatency !== false,
       overlay: (opts.overlay !== undefined ? opts.overlay : settings.get().overlay) === true,
       audio: opts.audio === true,
+      ...(opts.friend ? { expectedKey: opts.friend, title: `${friendName(opts.friend)} - Penguin Stream` } : {}),
     };
     state.reconnect = null;
+    state.withFriend = opts.friend ?? null;
     // Invitations are remembered for "Reconnect" automatically; an access
     // code opens a PC without asking, so only when the user ticks Remember.
-    const remember = !access || opts.remember === true;
+    // A friend's session code works once: reconnecting goes through the list.
+    const remember = opts.friend ? false : !access || opts.remember === true;
     launchViewer(viewerOpts, String(opts.code).trim(), 0, { access, remember });
     return { ok: true };
   }
@@ -835,6 +907,7 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
       state.reconnect = null;
       onSessionChange?.(true);
       pauseRemoteListener();
+      void friends?.pause();
       if (how.remember) { try { settings.update({ lastInvitation: invitation }); } catch { /* best effort */ } }
       logbook.info(`connected: ${t?.relayed ? 'relay' : 'direct'} ${t?.localType ?? ''}->${t?.remoteType ?? ''} ${t?.protocol ?? ''}`);
       setMode('viewing');
@@ -846,6 +919,7 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
     });
     scope.on('stats', (s) => { state.stats = s; broadcast('stats', s); logStats('view', s); });
     scope.on('error', (e) => pushLog(`error: ${e.message}`));
+    bindPeerInfo(scope);
     scope.on('closed', (reason) => {
       pushLog(`disconnected: ${reason}`);
       retryViewer(viewerOpts, invitation, reason, attempt, wasLive, how);
@@ -877,6 +951,236 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
       timer: setTimeout(() => { viewerRetry = null; if (!active) launchViewer(viewerOpts, invitation, next, how); }, delay),
     };
     viewerRetry.timer.unref?.();
+  }
+
+  /* ------------------------------ friends ------------------------------ */
+
+  /*
+   * People met in a session can be saved with a nickname. A saved friend is
+   * known by their device's permanent key, so they stay reachable when their
+   * address, network or invitation changes (signal/friends.mjs). Asking a
+   * friend to connect always needs their click; the session it starts is
+   * locked to the two keys involved.
+   */
+  let friends = null;            // FriendLines while "friends can reach me" is on
+  const friendName = (key) => ContactStore.displayName(key ? contacts.get(key) : null) || 'your friend';
+  const versionAtLeast = (v, want) => {
+    const [a, b] = [v, want].map((x) => String(x).split('.').map(Number));
+    for (let i = 0; i < 3; i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+    return true;
+  };
+  /** In a session that a friend's request must not interrupt. A share that only waits is fine. */
+  const busyNow = () => Boolean(viewerRetry || share?.paused
+    || (active && !(active.kind === 'host' && !active.remote && state.mode === 'hosting-waiting')));
+
+  function friendsPublic() {
+    const shown = (key) => {
+      const c = key ? contacts.get(key) : null;
+      return c && { id: c.fingerprint, name: ContactStore.displayName(c), status: c.status };
+    };
+    const inc = friends?.incoming, out = friends?.outgoing;
+    return {
+      enabled: Boolean(friends),
+      connected: (friends?.connected ?? 0) > 0,
+      list: contacts.list().map((c) => ({
+        id: c.fingerprint, name: ContactStore.displayName(c), nickname: c.nickname, deviceName: c.name, platform: c.platform,
+        version: c.version, status: c.status, addedYou: c.addedYou, lastSeen: c.lastSeen, lastSession: c.lastSession,
+        presence: c.status === 'friend' ? friends?.presenceOf(c.publicKey) ?? 'offline' : null,
+        // Older versions can be saved, but have no way to hear a request.
+        tooOld: Boolean(c.version) && !versionAtLeast(c.version, '1.6.0'),
+      })),
+      incoming: inc ? { requestId: inc.id, want: inc.want, ...shown(inc.publicKey) } : null,
+      outgoing: out ? { want: out.want, ringing: out.ringing, ...shown(out.publicKey) } : null,
+      session: shown(state.withFriend),
+      arranged: share ? share.friendsOnly : Boolean(state.withFriend),   // set up between friends: no invitation, no words
+      savePrompt: shown(state.savePrompt),
+    };
+  }
+
+  /* ------------------------------ updates ------------------------------ */
+
+  const updater = new Updater({ version: APP_VERSION, shell: desktop.updater ?? null, isBusy: () => Boolean(active || share || viewerRetry) });
+  let updateLogged = '';
+  updater.on('change', (st) => {
+    broadcast('update', st);
+    const line = st.status === 'available' ? `update available: ${st.version}` : st.status === 'installing' ? `installing update ${st.version}`
+      : st.status === 'error' ? `update: ${st.error}` : '';
+    if (line && line !== updateLogged) pushLog(line);
+    if (line) updateLogged = line;
+  });
+  let updateTimer = null;
+  function scheduleUpdateChecks() {
+    clearTimeout(updateTimer);
+    if (!desktop.updater?.packaged || settings.get().checkUpdates === false) return;
+    const tick = async () => {
+      // Never beside a live stream: look again when it is over.
+      if (!active && updater.state().status !== 'available') await updater.check();
+      updateTimer = setTimeout(tick, active ? 30 * 60_000 : 12 * 3600_000);
+      updateTimer.unref?.();
+    };
+    updateTimer = setTimeout(tick, 15_000);
+    updateTimer.unref?.();
+  }
+
+  const friendsChanged = () => {
+    try {
+      desktop.onFriends?.({ keepRunning: settings.get().keepRunning === true, online: Boolean(friends),
+        request: friends?.incoming ? { name: friendName(friends.incoming.publicKey), want: friends.incoming.want } : null });
+    } catch { /* shell only */ }
+    broadcast('state', publicState());
+  };
+
+  /** Learns who is on the other side of a session, and offers to save them. */
+  function bindPeerInfo(scope) {
+    scope.on('peer-info', (info) => {
+      let c;
+      try { c = contacts.seen(info.publicKey, { ...info, session: true }); } catch { return; }
+      if (c.status === 'recent' && !c.dismissed) state.savePrompt = c.publicKey;
+      friendsChanged();
+    });
+    scope.on('friend-added', (key) => {
+      try { contacts.seen(key, { addedYou: true }); } catch { return; }
+      onAddedYou(key);
+    });
+  }
+
+  function onAddedYou(key) {
+    const c = contacts.get(key);
+    if (!c || c.status === 'blocked') return;
+    pushLog(`${ContactStore.displayName(c)} added you as a friend`);
+    if (c.status === 'recent') {
+      state.savePrompt = key;
+      notify(`${ContactStore.displayName(c)} added you as a friend`, 'Open Penguin Stream to add them back.');
+    }
+    friendsChanged();
+  }
+
+  function startFriends() {
+    if (friends || !nostrEnabled(undefined) || settings.get().friendsOnline === false) return;
+    const f = new FriendLinesClass({
+      identity: identity.keypair, contacts, isBusy: busyNow,
+      describe: () => ({ name: settings.get().displayName || os.hostname(), platform: process.platform, version: APP_VERSION }),
+    });
+    friends = f;
+    const on = (event, fn) => f.on(event, (...a) => { if (friends === f) fn(...a); });
+    on('change', friendsChanged);
+    on('added-you', onAddedYou);
+    on('incoming', ({ publicKey, want }) => {
+      const name = friendName(publicKey);
+      pushLog(`${name} asks to ${want === 'view' ? 'see your screen' : 'show you their screen'}`);
+      notify(want === 'view' ? `${name} wants to connect to your screen` : `${name} wants to show you their screen`,
+        'Open Penguin Stream to accept or decline.');
+    });
+    on('incoming-ended', ({ publicKey, reason }) => {
+      if (reason !== 'cancelled' || !active) pushLog(`missed request from ${friendName(publicKey)}`);
+    });
+    on('outgoing-ended', ({ publicKey, reason }) => {
+      if (reason === 'cancelled') return;
+      const text = { declined: 'declined your request', busy: 'is in another session right now',
+        'no-answer': 'did not answer' }[reason] ?? reason;
+      pushLog(`${friendName(publicKey)} ${text}`);
+      broadcast('notice', `${friendName(publicKey)} ${text}`);
+    });
+    on('accepted', ({ publicKey, want, code }) => {
+      pushLog(`${friendName(publicKey)} accepted`);
+      const go = want === 'view' ? watchFriend(publicKey, code) : showFriend(publicKey, code);
+      go.catch((err) => { pushLog(`connect failed: ${err.message}`); });
+    });
+    f.start();
+  }
+
+  async function stopFriends() {
+    const f = friends;
+    friends = null;
+    await f?.stop();
+    friendsChanged();
+  }
+
+  /** Opens the screen of a friend who accepted. Only their saved device will do. */
+  const watchFriend = (key, code) => {
+    const s = settings.get();
+    return startViewer({ code, friend: key, sendKbm: s.sendKbm, sendPad: s.sendPad, lowLatency: s.lowLatency, audio: s.audio });
+  };
+  /** Shares this screen with one friend. */
+  const showFriend = (key, code, allow = {}) => {
+    const s = settings.get();
+    return startHost({ code, friend: key, audio: s.audio,
+      allowInput: allow.allowInput ?? s.allowInput, allowGamepad: allow.allowGamepad ?? s.allowGamepad });
+  };
+
+  async function answerFriend(requestId, accept, allow) {
+    const inc = friends?.incoming;
+    if (!inc || inc.id !== requestId) throw new Error('that request is no longer waiting');
+    const { publicKey, want } = inc;
+    if (!accept) { friends.answer(requestId, false); return; }
+    if (want === 'show') {
+      if (active || share || viewerRetry) throw new Error('stop sharing first, then accept');
+      await watchFriend(publicKey, friends.answer(requestId, true).code);
+      return;
+    }
+    if (share && !share.friendsOnly) {        // already waiting on an invitation: let the friend into that one
+      share.friends.add(publicKey);
+      friends.answer(requestId, true, share.code);
+      return;
+    }
+    const code = generateShareCode();
+    await showFriend(publicKey, code, allow);
+    friends.answer(requestId, true, code);
+  }
+
+  async function friendAction(body) {
+    const pick = (id) => {
+      const c = typeof id === 'string' ? contacts.get(id) : null;
+      if (!c) throw new Error('unknown contact');
+      return c;
+    };
+    const name = body.nickname === undefined ? undefined : String(body.nickname);
+    const online = () => { if (!friends) throw new Error('turn on "Friends can reach me" in Friends first'); return friends; };
+    switch (body.action) {
+      case 'save': {
+        const c = contacts.add(pick(body.id).publicKey, { nickname: name });
+        if (state.savePrompt === c.publicKey) state.savePrompt = null;
+        pushLog(`${ContactStore.displayName(c)} saved as a friend`);
+        // Tell them now if we are connected, else as soon as both are online.
+        if (active && state.mode !== 'hosting-waiting') active.instance.tellFriendAdded?.();
+        friends?.greet(c.publicKey);
+        break;
+      }
+      case 'dismiss': {
+        const c = contacts.dismiss(pick(body.id).publicKey);
+        if (state.savePrompt === c.publicKey) state.savePrompt = null;
+        break;
+      }
+      case 'rename': contacts.rename(pick(body.id).publicKey, name ?? ''); break;
+      case 'replace': contacts.replace(pick(body.id).publicKey, pick(body.with).publicKey); break;
+      case 'block':
+      case 'remove': {
+        const c = pick(body.id);
+        if (body.action === 'block') contacts.block(c.publicKey); else contacts.remove(c.publicKey);
+        trust.revoke(c.publicKey);
+        if (state.savePrompt === c.publicKey) state.savePrompt = null;
+        break;
+      }
+      case 'connect':
+      case 'show': {
+        const c = pick(body.id);
+        if (active || share || viewerRetry) throw new Error('end the current session first');
+        if (body.action === 'connect') online().call(c.publicKey, 'view');
+        else online().call(c.publicKey, 'show', generateShareCode());
+        break;
+      }
+      case 'cancel': online().cancelCall(); break;
+      case 'answer':
+        if (typeof body.accept !== 'boolean') throw new Error('accept must be boolean');
+        await answerFriend(String(body.requestId ?? ''), body.accept, {
+          ...(typeof body.allowInput === 'boolean' ? { allowInput: body.allowInput } : {}),
+          ...(typeof body.allowGamepad === 'boolean' ? { allowGamepad: body.allowGamepad } : {}) });
+        break;
+      case 'watch': friends?.watch(body.on === true && clients.size > 0); return;
+      default: throw new Error('unknown action');
+    }
+    friends?.sync();
+    friendsChanged();
   }
 
   /* ---------------------------- diagnostics ---------------------------- */
@@ -975,6 +1279,10 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
               const { remoteAccess, accessCode, startAtLogin, ...rest } = body ?? {};
               settings.update(rest);
               if ('remoteKeepAwake' in rest) remoteChanged();
+              if (rest.friendsOnline === true) startFriends();
+              else if (rest.friendsOnline === false) await stopFriends();
+              if ('keepRunning' in rest) friendsChanged();
+              if ('checkUpdates' in rest) scheduleUpdateChecks();
               if (Object.keys(rest).some((k) => REMOTE_SESSION_KEYS.has(k))) refreshRemoteListener();
             }
             return json(settings.publicSettings());
@@ -1003,6 +1311,14 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
               default: return json({ error: 'action must be enable, disable, new-code, end-session, prepare or start-at-login' }, 400);
             }
           }
+          case '/api/update':
+            if (body.action === 'check') return json(await updater.check());
+            if (body.action !== 'install') return json({ error: 'action must be check or install' }, 400);
+            if (!updater.state().canInstall) return json({ error: updater.state().reason ?? 'no update to install' }, 409);
+            // Takes a while; the UI follows along through 'update' messages.
+            updater.install().catch(() => { /* reported as state */ });
+            return json(updater.state());
+          case '/api/friends': await friendAction(body ?? {}); return json(friendsPublic());
           case '/api/monitors': return json({ monitors: await listMonitors({ fresh: true }) });
           case '/api/logs': return json({ path: logbook.file, dir: logbook.dir, text: logbook.tail(500) });
           case '/api/logs/open': openPath(logbook.dir); return json({ ok: true, dir: logbook.dir });
@@ -1137,7 +1453,10 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
     if (clients.size >= 8) { ws.close(4008, 'client limit'); return; }
     clients.add(ws);
     ws.send(JSON.stringify({ type: 'state', data: publicState() }));
-    ws.on('close', () => clients.delete(ws));
+    ws.on('close', () => {
+      clients.delete(ws);
+      if (!clients.size) friends?.watch(false);      // nobody is looking at the list any more
+    });
   });
 
   // A second copy (or another app) may already use the port: take any free one.
@@ -1170,6 +1489,11 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
     enableRemote({ startup: true }).catch((err) => pushLog(`remote access could not start: ${err.message}`));
   }
 
+  startFriends();
+  friendsChanged();
+  if (desktop.updater?.packaged) updater.cleanup();
+  scheduleUpdateChecks();
+
   const close = async () => {
     // Stop listening without switching remote access off (it resumes next start).
     if (remote) {
@@ -1179,7 +1503,9 @@ export async function startUi({ port = 47800, open = true, quiet = false, HostCl
       try { r.listener?.close('shutting down'); } catch { /* closed */ }
       r.listener = null;
     }
+    clearTimeout(updateTimer);
     stopActive('shutting down');
+    await stopFriends();
     logbook.info('=== Penguin Stream stop ===');
     process.off('SIGINT', shutdown);
     process.off('SIGTERM', shutdown);

@@ -101,7 +101,7 @@ class RendezvousChannel extends EventEmitter {
 async function run({
   role, code, rendezvousUrl, nostr, nostrRelays, identity, iceServers, iceTransportPolicy,
   onConsentRequest, onCode, onStatus, onHandshake, sessionTimeoutMs = 60_000, signal,
-  spentPartners = null,
+  spentPartners = null, expectedKey = null,
 }) {
   if (signal?.aborted) throw new Error('cancelled');
   const { scope, canonical, bytes: codeBytes } = codeInfo(code);
@@ -237,7 +237,15 @@ async function run({
     // The verification words exist as soon as the Noise handshake is done,
     // BEFORE the host approves. The viewer must see them then, or the host
     // is asked to compare words the viewer cannot show yet.
-    peer.once('handshake-complete', (info) => { try { onHandshake?.(info); } catch { /* UI only */ } });
+    peer.once('handshake-complete', (info) => {
+      // Connecting to a saved friend: the handshake proved which device this
+      // is, so anything but the saved key ends here, before media or input.
+      if (expectedKey && !Buffer.from(expectedKey).equals(info.remoteStatic)) {
+        finish(new Error('connection refused: this is not the device you saved'));
+        return;
+      }
+      try { onHandshake?.(info); } catch { /* UI only */ }
+    });
     peer.once('secure', (info) => finish(null, info));
     peer.once('error', (err) => finish(err));
     peer.once('consent-denied', (reason) => finish(new Error(`connection refused: ${reason}`)));

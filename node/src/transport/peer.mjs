@@ -422,6 +422,11 @@ export class Peer extends EventEmitter {
     return true;
   }
 
+  /** Bytes received so far; stands still when the other side has gone silent. */
+  get bytesReceived() {
+    try { return this.pc.bytesReceived?.() ?? 0; } catch { return 0; }
+  }
+
   get bufferedAmount() {
     try { return this.media?.bufferedAmount?.() ?? 0; } catch { return 0; }
   }

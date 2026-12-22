@@ -47,6 +47,18 @@ This page is deliberately blunt: it lists what was actually checked for this rel
 - The custom Noise implementation is tested but has not been independently audited. See [SECURITY.md](SECURITY.md).
 - Direct connections reveal your IP to the peer. Use **Relay only** to hide it (adds latency).
 
+## Friends and updates (1.6.0)
+
+| Area | Status |
+|---|---|
+| Saving, adding back, requests, blocking, key check | Automated with two complete copies of the app (real engine, real peer-to-peer connection, local mock relay) |
+| Dead connection and automatic return | Automated: one copy is frozen; the other notices after 5 s and the session comes back by itself |
+| Updating on Fedora and Debian/Ubuntu | The administrator step was run in clean Fedora 45, Debian 13 and Ubuntu 24.04 containers: an older copy replaced itself with the signed package; damaged packages were refused. **The password prompt on a real desktop is not verified yet** |
+| Updating on Windows | The installer with the switches the app uses replaced 1.5.0 and restarted the app under Wine. **Not verified on real Windows** |
+| GPU priority on Windows hosts | **Not verified on real Windows.** Compiled, and the calls run under Wine, which refuses them |
+| Presence and requests over the public relays | Run from one PC with two identities: a request rings in about 0.2 s and is accepted in about 0.4 s |
+| Friends across the Internet between two homes | **Not verified yet** |
+
 ## Remote access (1.5.0)
 
 | Area | Status |

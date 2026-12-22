@@ -190,6 +190,7 @@ test('during a live share the listener steps aside completely, and comes back wh
   const l = await until(() => listener(code));
   await call('/api/host', { allowInput: false });
   const shareHost = hosts.at(-1);
+  assert.ok(shareHost.opts.spentPartners instanceof Set, 'old attempts are remembered, so a reconnect is not held up');
   await shareHost.approve(request('SHAR-EVIE-WER0'));       // pending consent -> answer it
   await until(async () => (await state()).pendingConsent);
   await call('/api/consent', { approve: true });

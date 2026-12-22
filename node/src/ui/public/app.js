@@ -30,7 +30,7 @@ function toast(text, error = false) {
 
 const TITLES = {
   home: 'Home', connect: 'Connect', hosting: 'Sharing your screen', viewing: 'Remote desktop',
-  settings: 'Settings', devices: 'Devices', network: 'Network', log: 'Activity',
+  settings: 'Settings', friends: 'Friends', network: 'Network', log: 'Activity',
 };
 let page = 'home';
 let lastState = null;
@@ -53,6 +53,7 @@ function go(name) {
   $('page-title').textContent = TITLES[name] || '';
   if (name === 'network' && !netResult) runNetcheck();
   if (name === 'log') loadLogFile();
+  watchFriends();
 }
 for (const b of document.querySelectorAll('.nav-item')) b.onclick = () => go(b.dataset.page);
 $('net-mini').onclick = () => go('network');
@@ -559,30 +560,6 @@ function renderDevices(state) {
     const b = document.createElement('div'); b.className = 'v'; b.textContent = v;
     kv.append(a, b);
   }
-  const list = $('peer-list');
-  list.textContent = '';
-  if (!state.peers.length) {
-    const li = document.createElement('li');
-    li.className = 'muted';
-    li.textContent = 'No paired devices yet. Devices you approve appear here.';
-    list.appendChild(li);
-  }
-  for (const p of state.peers) {
-    const li = document.createElement('li');
-    const label = document.createElement('div');
-    const name = document.createElement('b');
-    name.textContent = `${p.label} (${p.role})`;
-    const fp = document.createElement('span');
-    fp.className = 'fp';
-    fp.textContent = p.fingerprint;
-    label.append(name, fp);
-    const btn = document.createElement('button');
-    btn.className = 'btn ghost';
-    btn.textContent = 'Forget';
-    btn.onclick = async () => { await api('revoke', { fingerprint: p.fingerprint }).catch((e) => toast(e.message, true)); refresh(); };
-    li.append(label, btn);
-    list.appendChild(li);
-  }
 }
 
 function render(state, statsOnly = false) {
@@ -591,7 +568,7 @@ function render(state, statsOnly = false) {
   $('device').textContent = `${state.identity.label} · ${state.identity.fingerprint}`;
   if (state.version) $('version').textContent = `v${state.version}`;
   renderInput(state);
-  if (!statsOnly) renderDevices(state);
+  if (!statsOnly) { renderDevices(state); renderFriends(state); renderUpdate(state.update); }
 
   const sp = sessionPage(state);
   $('nav-session').hidden = !sp;
@@ -625,19 +602,23 @@ function render(state, statsOnly = false) {
         renderMetrics('host', state);
       } else if (state.mode === 'hosting-live') {
         const t = state.transport || state.stats?.transport;
-        s.textContent = t?.relayed ? 'Live — streaming through your relay' : 'Live — streaming directly peer-to-peer';
+        const who = state.friends?.session ? `Live with ${state.friends.session.name}` : 'Live';
+        s.textContent = `${who} — streaming ${t?.relayed ? 'through your relay' : 'directly peer-to-peer'}`;
+        $('host-steps').hidden = state.friends?.arranged === true;
         s.className = 'status-banner live';
         setSteps('live');
         setPill('Sharing live', 'live');
         $('invite-card').hidden = true;
         renderMetrics('host', state);
       } else {
+        const arranged = state.friends?.arranged;
         s.textContent = state.mode === 'hosting-consent' ? 'Someone is asking to connect — compare the words.'
-          : 'Waiting for someone to connect…';
+          : arranged ? `Waiting for ${state.friends.session?.name ?? 'your friend'} to connect…` : 'Waiting for someone to connect…';
+        $('host-steps').hidden = arranged === true;
         s.className = 'status-banner';
         setSteps(state.mode === 'hosting-consent' ? 'verify' : 'invite');
         setPill(state.mode === 'hosting-consent' ? 'Approval needed' : 'Waiting for viewer', 'wait');
-        $('invite-card').hidden = false;
+        $('invite-card').hidden = arranged === true;
         $('host-metrics').hidden = true;
       }
       break;
@@ -646,7 +627,7 @@ function render(state, statsOnly = false) {
     case 'reconnecting':
     case 'viewing': {
       // Access codes: holding the code is the permission, nobody compares words.
-      if (state.sas && !state.viewerAccess) { $('viewer-sas').hidden = false; renderSasWords($('viewer-sas-words'), state.sas); }
+      if (state.sas && !state.viewerAccess && !state.friends?.arranged) { $('viewer-sas').hidden = false; renderSasWords($('viewer-sas-words'), state.sas); }
       else $('viewer-sas').hidden = true;
       const s = $('viewer-status');
       if (state.mode === 'reconnecting') {
@@ -657,12 +638,12 @@ function render(state, statsOnly = false) {
         $('viewer-metrics').hidden = true;
       } else if (state.mode === 'viewing') {
         const t = state.stats?.transport?.connected ? state.stats.transport : state.transport;
-        s.textContent = `${state.viewerAccess ? 'Connected to your PC' : 'Connected'} ${t?.relayed ? 'through a relay' : 'directly peer-to-peer'}`;
+        s.textContent = `${state.viewerAccess ? 'Connected to your PC' : state.friends?.session ? `Connected to ${state.friends.session.name}` : 'Connected'} ${t?.relayed ? 'through a relay' : 'directly peer-to-peer'}`;
         s.className = 'status-banner live';
         setPill('Connected', 'live');
         renderMetrics('viewer', state);
-      } else if (state.viewerAccess) {
-        s.textContent = 'Finding your PC and securing the connection…';
+      } else if (state.viewerAccess || state.friends?.arranged) {
+        s.textContent = `Finding ${state.viewerAccess ? 'your PC' : state.friends.session?.name ?? 'your friend'} and securing the connection…`;
         s.className = 'status-banner';
         setPill('Connecting…', 'wait');
         $('viewer-metrics').hidden = true;
@@ -776,6 +757,242 @@ $('connect-form').onsubmit = async (e) => {
     $('code-remember').checked = false;
     refresh();
   } catch (err) { toast(err.message, true); }
+};
+
+/* ------------------------------ updates ------------------------------ */
+
+let updateLater = null;      // version the user said "Later" to (until the app restarts)
+function renderUpdate(u) {
+  if (!u) return;
+  const working = u.status === 'downloading' || u.status === 'installing';
+  const failed = u.status === 'error' && u.version;
+  $('update-card').hidden = !(working || ((u.status === 'available' || failed) && updateLater !== u.version));
+  $('update-title').textContent = u.status === 'downloading' ? `Downloading ${u.version}… ${u.progress}%`
+    : u.status === 'installing' ? `Installing ${u.version}… the app restarts by itself`
+      : failed ? `Could not update to ${u.version}` : `Penguin Stream ${u.version} is available`;
+  $('update-notes').textContent = failed ? u.error : u.reason ?? u.notes;
+  $('update-progress').hidden = u.status !== 'downloading';
+  $('update-progress').value = u.progress;
+  $('update-install').hidden = working || !u.canInstall;
+  $('update-install').textContent = failed ? 'Try again' : 'Update now';
+  $('update-page').href = u.url;
+  $('update-page').textContent = u.canInstall ? "What's new" : 'Open download page';
+  $('update-later').hidden = working;
+  $('update-check').disabled = working || u.status === 'checking';
+  $('update-status').textContent = u.status === 'checking' ? 'Checking…' : u.version ? `${u.version} is available`
+    : u.status === 'error' ? `Check failed: ${u.error}` : u.status === 'current' ? `${u.current} is the latest version` : `Version ${u.current}`;
+}
+$('update-check').onclick = async () => {
+  updateLater = null;
+  try { renderUpdate(await api('update', { action: 'check' })); } catch (e) { toast(e.message, true); }
+};
+$('update-install').onclick = async () => {
+  if (lastState && lastState.mode !== 'idle') { toast('Finish the current session first, then update.', true); return; }
+  try { renderUpdate(await api('update', { action: 'install' })); } catch (e) { toast(e.message, true); }
+};
+$('update-later').onclick = () => { updateLater = lastState?.update?.version ?? null; $('update-card').hidden = true; };
+
+/* ------------------------------ friends ------------------------------ */
+
+const friendAction = (action, extra = {}) => api('friends', { action, ...extra });
+const attempt = async (fn) => { try { await fn(); } catch (e) { toast(e.message, true); } refresh(); };
+
+/** Asks the app to keep "online" fresh only while a list of friends is on screen. */
+let watched = null;
+function watchFriends() {
+  const on = (page === 'friends' || page === 'home') && document.visibilityState === 'visible'
+    && Boolean(lastState?.friends?.list.some((f) => f.status === 'friend'));
+  if (on === watched) return;
+  watched = on;
+  friendAction('watch', { on }).catch(() => { watched = null; });
+}
+document.addEventListener('visibilitychange', watchFriends);
+
+function ago(iso) {
+  const min = Math.round((Date.now() - Date.parse(iso)) / 60000);
+  if (!Number.isFinite(min)) return 'never';
+  if (min < 2) return 'just now';
+  if (min < 60) return `${min} min ago`;
+  if (min < 48 * 60) return `${Math.round(min / 60)} h ago`;
+  return new Date(iso).toLocaleDateString();
+}
+
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const button = (text, cls, onclick, title = '') => {
+  const b = el('button', `btn ${cls}`, text);
+  b.type = 'button';
+  b.title = title;
+  b.onclick = onclick;
+  return b;
+};
+
+function friendRow(f, idle, { compact = false } = {}) {
+  const li = el('li', `friend ${f.presence ?? ''}`);
+  const dot = el('i', 'dot');
+  const text = el('div', 'friend-text');
+  const why = f.tooOld ? 'Needs Penguin Stream 1.6 or newer on their side'
+    : !f.addedYou ? 'Has not added you back yet' : null;
+  const seen = f.presence === 'online' ? 'Online' : f.presence === 'busy' ? 'In a session' : `Last seen ${ago(f.lastSeen)}`;
+  text.append(el('b', '', f.name), el('small', '', why ?? [seen, f.nickname && f.deviceName !== f.nickname ? f.deviceName : null].filter(Boolean).join(' · ')));
+  const actions = el('div', 'friend-actions');
+  const can = idle && !why;
+  const connect = button('Ask to connect', f.presence === 'online' ? 'primary' : '',
+    () => attempt(() => friendAction('connect', { id: f.id })), why ?? 'See and control their screen, once they accept');
+  const show = button('Show my screen', '', () => attempt(() => friendAction('show', { id: f.id })), why ?? 'They see your screen, once they accept');
+  connect.disabled = show.disabled = !can;
+  actions.append(connect, show);
+  if (!compact) actions.append(button('Edit', 'ghost', () => openEdit(f)));
+  li.append(dot, text, actions);
+  return li;
+}
+
+const PRESENCE_ORDER = { online: 0, busy: 1, offline: 2 };
+let friendsKey = '';
+let promptFor = null;
+function renderFriends(state) {
+  const f = state.friends || { list: [] };
+  const idle = state.mode === 'idle' && !f.outgoing;
+
+  // Someone new: offer to save them. Keep what the user is typing.
+  const p = f.savePrompt;
+  $('save-prompt').hidden = !p;
+  if (p && promptFor !== p.id) {
+    promptFor = p.id;
+    const added = f.list.find((x) => x.id === p.id)?.addedYou;
+    $('save-prompt-title').textContent = added ? `${p.name} added you as a friend` : `Save ${p.name} as a friend?`;
+    $('save-prompt-sub').textContent = added ? 'Add them back and you can reach each other any time.' : 'Next time you connect with one click, no invitation needed.';
+    $('save-prompt-yes').textContent = added ? 'Add back' : 'Save';
+    $('save-prompt-name').value = '';
+    $('save-prompt-name').placeholder = `Nickname (${p.name})`;
+  }
+  if (!p) promptFor = null;
+
+  const out = f.outgoing;
+  $('calling').hidden = !out;
+  if (out) {
+    $('calling-title').textContent = out.ringing ? `Waiting for ${out.name} to accept…` : `Calling ${out.name}…`;
+    $('calling-sub').textContent = out.want === 'view' ? 'You asked to see their screen' : 'You offered to show your screen';
+  }
+
+  const inc = f.incoming;
+  if (inc && $('request-overlay').dataset.id !== inc.requestId) {
+    $('request-overlay').dataset.id = inc.requestId;
+    const view = inc.want === 'view';
+    $('request-title').textContent = view ? `${inc.name} wants to connect to your screen` : `${inc.name} wants to show you their screen`;
+    $('request-text').textContent = view ? 'They will see everything on the shared monitor.' : 'Their screen opens in a new window.';
+    $('request-allow').hidden = !view;
+    $('request-kbm').checked = settings?.allowInput !== false;
+    $('request-pad').checked = settings?.allowGamepad !== false;
+    document.title = `${inc.name} is asking — Penguin Stream`;
+  }
+  $('request-overlay').hidden = !inc;
+  if (!inc) { delete $('request-overlay').dataset.id; document.title = 'Penguin Stream'; }
+
+  // The lists are rebuilt only when something in them changed.
+  const key = JSON.stringify([f.list, f.enabled, f.connected, idle, Math.floor(Date.now() / 60000)]);
+  if (key === friendsKey) return;
+  friendsKey = key;
+  const mine = f.list.filter((x) => x.status === 'friend')
+    .sort((x, y) => PRESENCE_ORDER[x.presence] - PRESENCE_ORDER[y.presence] || x.name.localeCompare(y.name));
+  const recent = f.list.filter((x) => x.status === 'recent').sort((x, y) => Date.parse(y.lastSeen) - Date.parse(x.lastSeen));
+  const blocked = f.list.filter((x) => x.status === 'blocked');
+  const online = mine.filter((x) => x.presence === 'online').length;
+
+  $('friends-count').hidden = !online;
+  $('friends-count').textContent = String(online);
+  $('friends-status').textContent = !mine.length ? '' : !f.enabled ? 'You appear offline' : !f.connected ? 'Connecting…' : `${online} online`;
+  $('friends-empty').hidden = mine.length > 0;
+  $('friend-list').replaceChildren(...mine.map((x) => friendRow(x, idle && f.enabled)));
+  $('home-friends').hidden = !mine.length;
+  $('home-friend-list').replaceChildren(...mine.slice(0, 4).map((x) => friendRow(x, idle && f.enabled, { compact: true })));
+
+  $('recent-card').hidden = !recent.length;
+  $('recent-list').replaceChildren(...recent.map((x) => {
+    const li = el('li', 'friend');
+    const text = el('div', 'friend-text');
+    text.append(el('b', '', x.name), el('small', '', `${x.addedYou ? 'Added you · ' : ''}Last connected ${ago(x.lastSession ?? x.lastSeen)}`));
+    const actions = el('div', 'friend-actions');
+    actions.append(button(x.addedYou ? 'Add back' : 'Save', x.addedYou ? 'primary' : '', () => openEdit(x)),
+      button('Remove', 'ghost', () => attempt(() => friendAction('remove', { id: x.id }))));
+    li.append(text, actions);
+    return li;
+  }));
+  $('blocked-card').hidden = !blocked.length;
+  $('blocked-list').replaceChildren(...blocked.map((x) => {
+    const li = el('li', 'friend');
+    const text = el('div', 'friend-text');
+    text.append(el('b', '', x.name), el('small', '', x.id));
+    li.append(text, button('Unblock', '', () => attempt(() => friendAction('remove', { id: x.id }))));
+    return li;
+  }));
+  $('friends-login-row').hidden = state.remote?.startAtLogin === null || state.remote?.startAtLogin === undefined;
+  $('friends-login').checked = state.remote?.startAtLogin === true;
+  watchFriends();
+}
+
+$('home-friends-all').onclick = () => go('friends');
+$('save-prompt').onsubmit = (e) => {
+  e.preventDefault();
+  const id = promptFor, nickname = $('save-prompt-name').value.trim();
+  void attempt(async () => { await friendAction('save', { id, nickname }); toast('Saved. Find them under Friends.'); });
+};
+$('save-prompt-no').onclick = () => attempt(() => friendAction('dismiss', { id: promptFor }));
+$('calling-cancel').onclick = () => attempt(() => friendAction('cancel'));
+
+const answerRequest = (accept) => attempt(() => friendAction('answer', { requestId: $('request-overlay').dataset.id, accept,
+  allowInput: $('request-kbm').checked, allowGamepad: $('request-pad').checked }));
+$('request-accept').onclick = () => answerRequest(true);
+$('request-decline').onclick = () => answerRequest(false);
+
+let editing = null;
+function openEdit(f) {
+  editing = f;
+  const friend = f.status === 'friend';
+  $('edit-title').textContent = friend ? `Edit ${f.name}` : `Save ${f.name}`;
+  $('edit-name').value = f.nickname || '';
+  $('edit-name').placeholder = f.deviceName || 'Nickname';
+  const others = (lastState?.friends?.list ?? []).filter((x) => x.status === 'recent');
+  $('edit-device-row').hidden = !friend || !others.length;
+  $('edit-device').replaceChildren(new Option('No, same device', ''), ...others.map((x) => new Option(`${x.name} · ${x.id}`, x.id)));
+  $('edit-info').textContent = `Device ${f.id}${f.version ? ` · Penguin Stream ${f.version}` : ''}`;
+  $('edit-remove').hidden = !friend;
+  $('edit-overlay').hidden = false;
+  $('edit-name').focus();
+}
+const closeEdit = () => { editing = null; $('edit-overlay').hidden = true; };
+$('edit-cancel').onclick = closeEdit;
+$('edit-form').onsubmit = (e) => {
+  e.preventDefault();
+  const f = editing, nickname = $('edit-name').value.trim(), moved = $('edit-device').value;
+  closeEdit();
+  void attempt(async () => {
+    if (f.status !== 'friend') { await friendAction('save', { id: f.id, nickname }); return; }
+    await friendAction('rename', { id: f.id, nickname });
+    if (moved) await friendAction('replace', { id: f.id, with: moved });
+  });
+};
+$('edit-remove').onclick = () => {
+  const f = editing;
+  if (!confirm(`Remove ${f.name} from your friends?`)) return;
+  closeEdit();
+  void attempt(() => friendAction('remove', { id: f.id }));
+};
+$('edit-block').onclick = () => {
+  const f = editing;
+  if (!confirm(`Block ${f.name}? They can no longer connect or ask to.`)) return;
+  closeEdit();
+  void attempt(() => friendAction('block', { id: f.id }));
+};
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && editing) closeEdit(); });
+$('friends-login').onchange = async () => {
+  const box = $('friends-login');
+  try { await remoteAction('start-at-login', { on: box.checked }); if (box.checked && !settings.keepRunning && !lastState?.remote?.enabled) { $('opt-keep-running').checked = true; await saveSettings({ keepRunning: true }); } }
+  catch (e) { box.checked = !box.checked; toast(e.message, true); }
 };
 
 /* ------------------------------ remote access ------------------------------ */
@@ -981,6 +1198,7 @@ function connectWs() {
     if (type === 'state') render(data);
     else if (type === 'consent') showConsent(data);
     else if (type === 'notice') toast(data, true);
+    else if (type === 'update') { if (lastState) lastState.update = data; renderUpdate(data); }
     else if (type === 'stats' && lastState) { lastState.stats = data; render(lastState, true); }
     else if (type === 'log') {
       const el = $('log');

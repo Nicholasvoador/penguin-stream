@@ -1,6 +1,6 @@
 # Packaging status
 
-No installer is released or signed. Build/run from source is the supported development delivery. `cmake --install media/build --prefix <project-staging-directory>` stages ps-media; set `PS_MEDIA_BIN` to that executable when running the Node CLI outside its default build path. This must not target system directories without separate approval.
+`cmake --install media/build --prefix <project-staging-directory>` stages ps-media; set `PS_MEDIA_BIN` to that executable when running the Node CLI outside its default build path. This must not target system directories without separate approval.
 
 A complete offline bundle must include the Node runtime (or a documented compatible prerequisite), production `npm ci --omit=dev` dependencies including the platform/architecture-specific node-datachannel addon, `node/`, `turn/` (CLI imports it even when unused), and ps-media with its FFmpeg/SDL runtime libraries. Audio additionally requires FFmpeg/FFplay and Linux pactl. Do not copy Linux binaries/node_modules to Windows. Review FFmpeg codec configuration and linked-library licenses before redistribution; the package's MIT field does not supersede third-party licenses.
 
@@ -16,6 +16,19 @@ when that release moves: the `.deb`s already build inside per-release containers
 the target Fedora (its `Requires` are computed from the engine binary). `scripts/build-desktop.sh` refuses to
 package an engine whose libraries are missing on the build host, which is exactly the state that produces an
 uninstallable RPM.
+
+## Release steps
+
+Run the builds one after another; container builds relabel the repo and break each other when run in parallel.
+
+1. `npm run dist:linux` (RPM for this Fedora release), then `scripts/build-rpm.sh <other release>`, `npm run dist:deb`,
+   `npm run dist:win`.
+2. `scripts/test-deb.sh`.
+3. `node scripts/release-manifest.mjs` **last**: it signs `update.json` and writes `SHA256SUMS.txt`. Any rebuild afterwards
+   invalidates it. The key is at `~/.config/penguin-stream-release/ed25519.pem` (keep a backup; without it installed copies
+   can no longer update themselves).
+4. Upload every package together with `update.json` and `SHA256SUMS.txt`, and mark the release as *latest*: the app reads
+   `releases/latest/download/update.json`. Keep the file names as built, because `update.json` refers to them.
 
 ## Local allowlisted archive
 

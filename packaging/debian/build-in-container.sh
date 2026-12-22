@@ -47,6 +47,10 @@ cp -a /app/. "$ROOTDIR/opt/penguin-stream/"
 install -m755 /tmp/engine/ps-media "$ROOTDIR/opt/penguin-stream/resources/bin/ps-media"
 strip "$ROOTDIR/opt/penguin-stream/resources/bin/ps-media"
 chmod 4755 "$ROOTDIR/opt/penguin-stream/chrome-sandbox"
+# In-app updates: root helper (started through pkexec) and its polkit prompt.
+install -m755 /src/packaging/linux/ps-update "$ROOTDIR/opt/penguin-stream/resources/bin/ps-update"
+install -Dm644 /src/packaging/linux/io.github.nicholasvoador.penguinstream.policy \
+  "$ROOTDIR/usr/share/polkit-1/actions/io.github.nicholasvoador.penguinstream.policy"
 ln -s /opt/penguin-stream/penguin-stream "$ROOTDIR/usr/bin/penguin-stream"
 install -m644 /src/desktop/build/icon.png "$ROOTDIR/usr/share/icons/hicolor/512x512/apps/penguin-stream.png"
 install -m644 /src/packaging/linux/penguin-stream.desktop "$ROOTDIR/usr/share/applications/penguin-stream.desktop"
@@ -74,7 +78,7 @@ Architecture: amd64
 Maintainer: Penguin Stream contributors <noreply@github.com>
 Installed-Size: ${SIZE}
 Depends: ${DEPS}, xdg-desktop-portal
-Recommends: xdg-desktop-portal-gnome | xdg-desktop-portal-kde, pipewire
+Recommends: xdg-desktop-portal-gnome | xdg-desktop-portal-kde, pipewire, pkexec | policykit-1
 Section: net
 Priority: optional
 Homepage: https://github.com/Nicholasvoador/penguin-stream

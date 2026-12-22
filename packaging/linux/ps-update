@@ -1,0 +1,12 @@
+#!/bin/sh
+# Installs a downloaded Penguin Stream update as root. Started through pkexec
+# (see io.github.nicholasvoador.penguinstream.policy); not for direct use.
+#   ps-update <package> <signed update.json>
+# All checks are in node/src/app/updater.mjs (installAsRoot). It runs from the
+# installed, root-owned app, never from anything the user can write to.
+set -eu
+unset NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+ELECTRON_RUN_AS_NODE=1
+export PATH ELECTRON_RUN_AS_NODE
+exec /opt/penguin-stream/penguin-stream /opt/penguin-stream/resources/app.asar/node/src/app/update-root.mjs "$1" "$2"

@@ -94,6 +94,7 @@ else
   mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,RPMS,SRPMS,BUILDROOT}
   cp -a "$ROOT/dist/linux-unpacked" "$TOP/SOURCES/linux-unpacked"
   cp "$ROOT/desktop/build/icon.png" "$TOP/SOURCES/icon.png"
+  cp "$ROOT/packaging/linux/ps-update" "$ROOT/packaging/linux/io.github.nicholasvoador.penguinstream.policy" "$TOP/SOURCES/"
   rpmbuild -bb --quiet --define "_topdir $TOP" --define "ps_version $VERSION" \
     "$ROOT/packaging/fedora/penguin-stream.spec"
   cp "$TOP"/RPMS/x86_64/penguin-stream-"$VERSION"-*.rpm "$ROOT/dist/"

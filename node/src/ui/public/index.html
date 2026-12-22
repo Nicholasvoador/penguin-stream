@@ -28,6 +28,7 @@
   <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 18a9 9 0 1 1 16 0"/><path d="m12 13 4-5"/><circle cx="12" cy="13" r="1.3"/></symbol>
   <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4.5 6v5.5c0 4.5 3.2 8.2 7.5 9.5 4.3-1.3 7.5-5 7.5-9.5V6z"/><path d="m9 12 2 2 4-4"/></symbol>
   <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4.5"/><path d="m11.2 11.8 8.3-8.3M16.5 6.5l2.5 2.5M14 9l2 2"/></symbol>
+  <symbol id="i-friends" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.8a3.5 3.5 0 0 1 0 6.4M18 14.2a6.5 6.5 0 0 1 3.5 5.8"/></symbol>
   <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.6 6.8a8 8 0 1 0 10.8 0"/></symbol>
 </svg>
 
@@ -40,7 +41,7 @@
     <nav id="nav">
       <button class="nav-item" data-page="home"><svg><use href="#i-home"/></svg><span>Home</span></button>
       <button class="nav-item live-item" data-page="session" id="nav-session" hidden><svg><use href="#i-live"/></svg><span>Live session</span><i class="dot"></i></button>
-      <button class="nav-item" data-page="devices"><svg><use href="#i-devices"/></svg><span>Devices</span></button>
+      <button class="nav-item" data-page="friends"><svg><use href="#i-friends"/></svg><span>Friends</span><em class="count" id="friends-count" hidden></em></button>
       <button class="nav-item" data-page="settings"><svg><use href="#i-settings"/></svg><span>Settings</span></button>
       <button class="nav-item" data-page="network"><svg><use href="#i-network"/></svg><span>Network</span></button>
       <button class="nav-item" data-page="log"><svg><use href="#i-log"/></svg><span>Activity</span></button>
@@ -57,6 +58,25 @@
       <div class="pill" id="status-pill"><i class="dot"></i><span>Ready</span></div>
     </header>
 
+    <div class="notices">
+      <div class="card notice-card" id="update-card" hidden>
+        <div class="notice-text"><b id="update-title"></b><small id="update-notes"></small><progress id="update-progress" max="100" value="0" hidden></progress></div>
+        <button class="btn primary" type="button" id="update-install">Update now</button>
+        <a class="btn" id="update-page" target="_blank" rel="noopener noreferrer">What's new</a>
+        <button class="btn ghost" type="button" id="update-later">Later</button>
+      </div>
+      <form class="card notice-card" id="save-prompt" hidden>
+        <div class="notice-text"><b id="save-prompt-title">Save as a friend?</b><small id="save-prompt-sub"></small></div>
+        <input id="save-prompt-name" maxlength="40" placeholder="Nickname" spellcheck="false" autocomplete="off" aria-label="Nickname">
+        <button class="btn primary" type="submit" id="save-prompt-yes">Save</button>
+        <button class="btn ghost" type="button" id="save-prompt-no">Not now</button>
+      </form>
+      <div class="card notice-card" id="calling" hidden>
+        <div class="notice-text"><b id="calling-title"></b><small id="calling-sub"></small></div>
+        <button class="btn" type="button" id="calling-cancel">Cancel</button>
+      </div>
+    </div>
+
     <!-- HOME ------------------------------------------------------------->
     <section class="page" id="page-home">
       <div class="hero-grid">
@@ -72,6 +92,11 @@
           <small>Paste an invitation from the host to view and control their desktop.</small>
           <span class="action-cta">Enter invitation →</span>
         </button>
+      </div>
+
+      <div class="card" id="home-friends" hidden>
+        <div class="card-head"><h2>Friends</h2><button class="btn ghost small-btn" type="button" id="home-friends-all">See all</button></div>
+        <ul class="friend-list" id="home-friend-list"></ul>
       </div>
 
       <div class="card stream-setup">
@@ -402,6 +427,14 @@
         </div>
       </div>
 
+      <div class="card">
+        <div class="card-head"><h2>Updates</h2><span class="hint-inline" id="update-status"></span></div>
+        <div class="toggle-list compact">
+          <label class="toggle"><span class="t-text"><b>Look for new versions</b><small>Tells you when there is one. Nothing is installed until you click Update.</small></span><input type="checkbox" id="opt-check-updates" data-setting="checkUpdates"><i class="switch"></i></label>
+        </div>
+        <div class="action-row"><button class="btn" type="button" id="update-check">Check now</button></div>
+      </div>
+
       <details class="card advanced">
         <summary>Advanced network options</summary>
         <div class="toggle-list compact">
@@ -415,16 +448,35 @@
       </details>
     </section>
 
-    <!-- DEVICES ---------------------------------------------------------->
-    <section class="page" id="page-devices">
+    <!-- FRIENDS ---------------------------------------------------------->
+    <section class="page" id="page-friends">
       <div class="card">
-        <div class="card-head"><h2>This device</h2></div>
+        <div class="card-head"><h2>Friends</h2><span class="hint-inline" id="friends-status"></span></div>
+        <ul class="friend-list" id="friend-list"></ul>
+        <p class="muted small" id="friends-empty">Nobody saved yet. Connect with someone once using an invitation, and Penguin Stream offers to save them here.</p>
+      </div>
+      <div class="card" id="recent-card" hidden>
+        <div class="card-head"><h2>People you connected with</h2><span class="hint-inline">Not saved yet</span></div>
+        <ul class="friend-list" id="recent-list"></ul>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Being reachable</h2></div>
+        <div class="toggle-list compact">
+          <label class="toggle"><span class="t-text"><b>Friends can reach me</b><small>People you saved see when you are online and can ask to connect. You always decide.</small></span><input type="checkbox" id="opt-friends-online" data-setting="friendsOnline"><i class="switch"></i></label>
+          <label class="toggle"><span class="t-text"><b>Keep running when I close the window</b><small>Stays in the tray, so a friend's request still reaches you</small></span><input type="checkbox" id="opt-keep-running" data-setting="keepRunning"><i class="switch"></i></label>
+          <label class="toggle" id="friends-login-row"><span class="t-text"><b>Start Penguin Stream when I log in</b><small>In the tray, no window</small></span><input type="checkbox" id="friends-login"><i class="switch"></i></label>
+        </div>
+        <label class="field name-field">Your name, as friends see it <input id="opt-display-name" data-setting="displayName" maxlength="40" spellcheck="false" placeholder="This computer's name"></label>
+      </div>
+      <details class="card advanced" id="blocked-card" hidden>
+        <summary>Blocked</summary>
+        <ul class="friend-list" id="blocked-list"></ul>
+      </details>
+      <details class="card advanced">
+        <summary>This device</summary>
         <div class="kv" id="this-device"></div>
-      </div>
-      <div class="card">
-        <div class="card-head"><h2>Paired devices</h2><span class="hint-inline">Devices you approved before</span></div>
-        <ul class="peer-list" id="peer-list"></ul>
-      </div>
+        <p class="muted small">The fingerprint is this device's permanent address for friends. It stays the same when your internet connection or invitation changes.</p>
+      </details>
     </section>
 
     <!-- NETWORK ---------------------------------------------------------->
@@ -482,6 +534,39 @@
       <button class="btn primary" id="consent-allow">Allow — words match</button>
     </div>
   </div>
+</div>
+
+<!-- a friend asks to connect -->
+<div id="request-overlay" class="overlay" hidden>
+  <div class="modal" role="alertdialog" aria-labelledby="request-title">
+    <h2 id="request-title">Request</h2>
+    <p id="request-text"></p>
+    <div class="toggle-list compact" id="request-allow">
+      <label class="toggle"><span class="t-text"><b>Let them use my keyboard &amp; mouse</b></span><input type="checkbox" id="request-kbm"><i class="switch"></i></label>
+      <label class="toggle"><span class="t-text"><b>Let them use controllers</b></span><input type="checkbox" id="request-pad"><i class="switch"></i></label>
+    </div>
+    <div class="actions">
+      <button class="btn" type="button" id="request-decline">Decline</button>
+      <button class="btn primary" type="button" id="request-accept">Accept</button>
+    </div>
+  </div>
+</div>
+
+<!-- edit a friend -->
+<div id="edit-overlay" class="overlay" hidden>
+  <form class="modal" id="edit-form">
+    <h2 id="edit-title">Edit friend</h2>
+    <label class="field">Nickname <input id="edit-name" maxlength="40" spellcheck="false" autocomplete="off"></label>
+    <label class="field" id="edit-device-row">Moved to a new device? <select id="edit-device"></select></label>
+    <p class="muted small" id="edit-info"></p>
+    <div class="actions">
+      <button class="btn ghost danger-text" type="button" id="edit-block">Block</button>
+      <button class="btn ghost danger-text" type="button" id="edit-remove">Remove</button>
+      <span class="grow"></span>
+      <button class="btn" type="button" id="edit-cancel">Cancel</button>
+      <button class="btn primary" type="submit">Save</button>
+    </div>
+  </form>
 </div>
 
 <div class="toast" id="toast" role="alert" hidden></div>
